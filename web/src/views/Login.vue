@@ -166,7 +166,7 @@ async function enterAsGuest() {
 }
 .auth-card button[type="submit"] {
   height: 38px; border-radius: var(--radius-sm); border: 0;
-  background: var(--color-primary); color: #fff; font-weight: 500; cursor: pointer;
+  background: var(--color-primary); color: var(--color-on-primary); font-weight: 500; cursor: pointer;
 }
 .auth-card button[type="submit"]:disabled { opacity: 0.6; cursor: not-allowed; }
 .turnstile-box {
