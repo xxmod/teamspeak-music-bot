@@ -2742,6 +2742,7 @@ export class BotInstance extends EventEmitter {
     this.isAdvancing = true;
     let started = false;
     try {
+      if (this.player.getState() !== "idle") this.player.stop(true);
       this.voteSkipUsers.clear();
       // 在 FM 模式下保障至少 6 轮跳过重试（支持跨批次 refill），确保连续受限曲目能被自动跳过
       const effectiveRetries = this.isFmMode ? Math.max(maxRetries, 6) : maxRetries;
