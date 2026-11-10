@@ -126,6 +126,18 @@ export function encryptNeteaseEapi(url: string, object: unknown): string {
   return cipher.update(data, "utf8", "hex") + cipher.final("hex");
 }
 
+const SET_COOKIE_ATTRIBUTES = new Set([
+  "max-age",
+  "expires",
+  "path",
+  "domain",
+  "samesite",
+  "httponly",
+  "secure",
+  "priority",
+  "partitioned",
+]);
+
 export function parseNeteaseCookie(cookie?: string): Record<string, string> {
   const result: Record<string, string> = {};
   if (!cookie) return result;
@@ -134,10 +146,19 @@ export function parseNeteaseCookie(cookie?: string): Record<string, string> {
     if (idx > 0) {
       const key = part.slice(0, idx).trim();
       const val = part.slice(idx + 1).trim();
-      if (key) result[key] = val;
+      if (key && !SET_COOKIE_ATTRIBUTES.has(key.toLowerCase())) {
+        result[key] = val;
+      }
     }
   }
   return result;
+}
+
+export function sanitizeNeteaseCookie(cookie?: string): string {
+  const parsed = parseNeteaseCookie(cookie);
+  return Object.entries(parsed)
+    .map(([k, v]) => `${k}=${v}`)
+    .join("; ");
 }
 
 // NetEase quality levels: standard(128k) higher(192k) exhigh(320k) lossless(flac) hires(hi-res) jyeffect jymaster
@@ -179,11 +200,13 @@ export class NeteaseProvider implements MusicProvider {
   }
 
   private get cookieParams(): Record<string, string> {
-    return this.cookie ? { cookie: this.cookie } : {};
+    const c = sanitizeNeteaseCookie(this.cookie);
+    return c ? { cookie: c } : {};
   }
 
   private getCookieParams(cookieOverride?: string): Record<string, string> {
-    const c = cookieOverride !== undefined ? cookieOverride : this.cookie;
+    const raw = cookieOverride !== undefined ? cookieOverride : this.cookie;
+    const c = sanitizeNeteaseCookie(raw);
     return c ? { cookie: c } : {};
   }
 
@@ -233,9 +256,29 @@ export class NeteaseProvider implements MusicProvider {
 
   async getSongUrl(songId: string, quality?: string): Promise<SongUrlResult | null> {
     const level = quality ?? this.quality;
-    const res = await this.api.get("/song/url/v1", {
-      params: { id: songId, level, ...this.cookieParams },
-    });
+    const parsed = parseNeteaseCookie(this.cookie);
+    if (!parsed.os) {
+      parsed.os = "iphone";
+    }
+    const songUrlCookie = Object.entries(parsed)
+      .map(([k, v]) => `${k}=${v}`)
+      .join("; ");
+
+    let res: any;
+    try {
+      res = await this.api.get("/song/url/v1", {
+        params: { id: songId, level, cookie: songUrlCookie },
+      });
+    } catch {
+      res = await this.api.get("/song/url/v1", {
+        params: {
+          id: songId,
+          level,
+          crypto: "weapi",
+          ...this.cookieParams,
+        },
+      });
+    }
     const item = res.data?.data?.[0];
     const url = item?.url;
     if (!url) return null;

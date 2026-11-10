@@ -5,6 +5,7 @@ import {
   mapNeteaseSongs,
   mapNeteaseArtists,
   parseNeteaseTrial,
+  sanitizeNeteaseCookie,
   NeteaseProvider,
 } from "./netease.js";
 
@@ -373,4 +374,57 @@ describe("NeteaseProvider.scrobble", () => {
     expect(ok2).toBe(false);
   });
 });
+
+describe("NeteaseProvider.getSongUrl & cookie sanitization", () => {
+  it("strips Set-Cookie metadata attributes while preserving auth keys", () => {
+    const raw =
+      "MUSIC_U=secret_token; Max-Age=2147483647; Expires=Mon, 04 Oct 2094 14:05:15 GMT; Path=/; HttpOnly;; __csrf=csrf_token; Path=/api/clientlog";
+    expect(sanitizeNeteaseCookie(raw)).toBe("MUSIC_U=secret_token; __csrf=csrf_token");
+  });
+
+  it("injects os=iphone on primary /song/url/v1 request to align with eapi iPhone UA", async () => {
+    const p = new NeteaseProvider("http://x");
+    p.setCookie("MUSIC_U=abc; Max-Age=2147483647; Path=/; __csrf=def");
+    const get = vi.fn().mockResolvedValue({
+      data: { data: [{ url: "http://music.126.net/a.mp3" }] },
+    });
+    (p as any).api = { get };
+
+    const res = await p.getSongUrl("406737702");
+    expect(res).toEqual({ url: "http://music.126.net/a.mp3", trialDuration: undefined });
+    expect(get).toHaveBeenCalledTimes(1);
+    expect(get).toHaveBeenCalledWith("/song/url/v1", {
+      params: {
+        id: "406737702",
+        level: "exhigh",
+        cookie: "MUSIC_U=abc; __csrf=def; os=iphone",
+      },
+    });
+  });
+
+  it("falls back to crypto=weapi when primary eapi request fails with 400 (-460)", async () => {
+    const p = new NeteaseProvider("http://x");
+    p.setCookie("MUSIC_U=abc; __csrf=def");
+    const get = vi
+      .fn()
+      .mockRejectedValueOnce(new Error("Request failed with status code 400"))
+      .mockResolvedValueOnce({
+        data: { data: [{ url: "http://music.126.net/fallback.mp3" }] },
+      });
+    (p as any).api = { get };
+
+    const res = await p.getSongUrl("406737702");
+    expect(res).toEqual({ url: "http://music.126.net/fallback.mp3", trialDuration: undefined });
+    expect(get).toHaveBeenCalledTimes(2);
+    expect(get).toHaveBeenNthCalledWith(2, "/song/url/v1", {
+      params: {
+        id: "406737702",
+        level: "exhigh",
+        crypto: "weapi",
+        cookie: "MUSIC_U=abc; __csrf=def",
+      },
+    });
+  });
+});
+
 
