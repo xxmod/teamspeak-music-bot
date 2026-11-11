@@ -266,8 +266,9 @@ export function createAuthRouter(
     if (/^cookie:\s*/i.test(raw)) {
       raw = raw.replace(/^cookie:\s*/i, "").trim();
     }
-    if (platform === "qq" && qqSession) {
+    if (platform === "qq") {
       try {
+        if (!qqSession) cookieStore?.save("qq", raw);
         provider.setCookie(raw);
         res.json({ success: true });
       } catch {
