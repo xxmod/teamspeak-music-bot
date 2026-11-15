@@ -13,7 +13,7 @@ import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import { analyzeAudioLoudness, BACKGROUND_ANALYZE_SECONDS } from "../audio/normalizer.js";
 import type { MusicProvider, Platform, Song } from "../music/provider.js";
 import {
-  parseCommandWithFallback,
+  parseCommand,
   canRunCommand,
   type ParsedCommand,
 } from "./commands.js";
@@ -875,7 +875,7 @@ export class BotInstance extends EventEmitter {
   }
 
   private async handleTextMessage(msg: TS3TextMessage): Promise<void> {
-    const parsed = parseCommandWithFallback(
+    const parsed = parseCommand(
       msg.message,
       this.config.commandPrefix,
       this.config.commandAliases,
