@@ -3,6 +3,7 @@ import axios, { type AxiosInstance } from "axios";
 import type {
   MusicProvider,
   Song,
+  SongUrlRequestOptions,
   SongUrlResult,
   Playlist,
   PlaylistDetail,
@@ -52,29 +53,34 @@ const BILI_PCDN_HOST = /\.mcdn\.bilivideo\.cn$|\.szbdyd\.com$|\.mountaintoys\.cn
 
 /**
  * Pick the audio URL least likely to die mid-stream: the first upos/cos
- * mirror among baseUrl + backupUrl, else the baseUrl as before.
+ * mirror among baseUrl + backupUrl. When recovering, exhaust untried hosts
+ * before reusing a failed host whose newly signed URL may still work.
  */
 export function pickStableAudioUrl(stream: {
   baseUrl?: string;
   base_url?: string;
   backupUrl?: string[];
   backup_url?: string[];
-}): string | undefined {
+}, avoidHosts?: ReadonlySet<string>): string | undefined {
   const primary = stream.baseUrl ?? stream.base_url;
-  const candidates = [primary, ...(stream.backupUrl ?? stream.backup_url ?? [])].filter(
-    (u): u is string => typeof u === "string" && u.length > 0,
-  );
-  const stable = candidates.find((u) => {
-    try {
-      const parsed = new URL(u);
-      if (BILI_PCDN_HOST.test(parsed.hostname)) return false;
-      if (parsed.searchParams.get("os") === "mcdn" || parsed.searchParams.has("mcdnid")) return false;
-      return true;
-    } catch {
-      return false;
-    }
-  });
-  return stable ?? primary;
+  const candidates = [primary, ...(stream.backupUrl ?? stream.backup_url ?? [])]
+    .filter((url): url is string => typeof url === "string" && url.length > 0)
+    .map((url) => {
+      try {
+        const parsed = new URL(url);
+        return {
+          url,
+          host: parsed.hostname.replace(/\.$/, ""),
+          isMcdn: parsed.searchParams.get("os") === "mcdn" || parsed.searchParams.has("mcdnid"),
+        };
+      } catch {
+        return { url, host: undefined, isMcdn: false };
+      }
+    });
+  const stable = candidates.filter(({ host, isMcdn }) => host && !BILI_PCDN_HOST.test(host) && !isMcdn);
+  const isUntried = ({ host }: (typeof candidates)[number]) => host && !avoidHosts?.has(host);
+
+  return stable.find(isUntried)?.url ?? candidates.find(isUntried)?.url ?? stable[0]?.url ?? primary;
 }
 
 /**
@@ -371,7 +377,11 @@ export class BiliBiliProvider implements MusicProvider {
     return this.cidCache.get(key) ?? this.cidCache.get(`${bvid}?p=${page}`) ?? this.cidCache.get(bvid) ?? null;
   }
 
-  async getSongUrl(songId: string, _quality?: string): Promise<SongUrlResult | null> {
+  async getSongUrl(
+    songId: string,
+    _quality?: string,
+    options?: SongUrlRequestOptions,
+  ): Promise<SongUrlResult | null> {
     const { bvid, page } = parseBilibiliId(songId);
     const cid = await this.getCid(bvid, page);
     if (!cid) return null;
@@ -394,7 +404,7 @@ export class BiliBiliProvider implements MusicProvider {
         (b.bandwidth ?? 0) > (a.bandwidth ?? 0) ? b : a
       );
 
-      const biliUrl = pickStableAudioUrl(best);
+      const biliUrl = pickStableAudioUrl(best, options?.avoidHosts);
       return biliUrl ? { url: biliUrl } : null;
     } catch {
       return null;
