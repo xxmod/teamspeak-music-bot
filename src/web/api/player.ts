@@ -1,5 +1,6 @@
 import { Router } from "express";
 import type { BotManager } from "../../bot/manager.js";
+import type { BotInstance } from "../../bot/instance.js";
 import type { BotDatabase } from "../../data/database.js";
 import type { MusicProvider, Song, ArtistSongPage } from "../../music/provider.js";
 import type { Logger } from "../../logger.js";
@@ -72,6 +73,10 @@ export function createPlayerRouter(
     next();
   });
 
+  const whyUnplayable = (song: { name?: string; id?: string }, reason?: string): string => {
+    const label = song.name || song.id || "这首歌";
+    return reason ? `无法播放「${label}」：${reason}` : `无法播放「${label}」`;
+  };
   /** Map API platform string to the corresponding command flag. */
   const platformFlag = (platform: unknown): string => {
     if (platform === "bilibili") return "-b";
@@ -280,10 +285,10 @@ export function createPlayerRouter(
   // Jump to a specific index in the queue (without clearing it)
   router.post("/:botId/play-at", authorize({ capability: "player.control" }), async (req, res) => {
     try {
-      const bot = (req as any).bot;
+      const bot: BotInstance = (req as any).bot;
       const { index } = req.body;
-      if (typeof index !== "number" || index < 0) {
-        res.status(400).json({ error: "index is required" });
+      if (!Number.isSafeInteger(index) || index < 0) {
+        res.status(400).json({ error: "index must be a non-negative integer" });
         return;
       }
       // Serialize the index-validation + stop/reset/playAt/resolveAndPlay so a
@@ -294,22 +299,23 @@ export function createPlayerRouter(
         // Validate the index BEFORE stopping current playback — otherwise an
         // invalid index silently kills the user's current song and leaves the
         // queue idle.
-        if (index >= queue.size()) {
-          return { status: 400 as const, body: { error: "Invalid queue index" } };
-        }
-        bot.finishCurrentPlayingTrack?.(false);
-        bot.getPlayer().stop(true);
-        bot.getPlayer().resetFailures();
         const song = queue.playAt(index);
         if (!song) {
           return { status: 400 as const, body: { error: "Invalid queue index" } };
         }
+        bot.finishCurrentPlayingTrack?.(false);
+        const player = bot.getPlayer();
+        player.stop(true);
+        player.resetFailures();
+        const session = player.getPlaybackSessionId();
+        bot.emit("stateChange");
         const ok = await bot.resolveAndPlay(song);
         if (!ok) {
-          bot.getPlayer().stop();
-          return { body: { message: `Cannot play: ${song.name}` } };
+          // Abandon this transition's silence loop, leaving newer playback alone.
+          if (queue.current() === song && player.getPlaybackSessionId() === session) player.stop();
+          return { body: { ok: false, message: whyUnplayable(song) } };
         }
-        return { body: { message: `Now playing: ${song.name} - ${song.artist}` } };
+        return { body: { ok: true, message: `Now playing: ${song.name} - ${song.artist}` } };
       });
       if (result.status) {
         res.status(result.status).json(result.body);
