@@ -8,6 +8,7 @@
     <Toast />
     <Queue class="mobile-queue" :open="mobileQueueOpen" @close="mobileQueueOpen = false" />
     <BilibiliPartModal />
+    <DownloadQualityModal />
 
     <!-- Mobile mini player -->
     <div v-if="currentSong" class="m-player" @click="onPlayerRowClick">
@@ -104,6 +105,7 @@ import CoverArt from './components/CoverArt.vue';
 import Toast from './components/Toast.vue';
 import Queue from './components/Queue.vue';
 import BilibiliPartModal from './components/BilibiliPartModal.vue';
+import DownloadQualityModal from './components/DownloadQualityModal.vue';
 
 const playerStore = usePlayerStore();
 const session = useSession();
@@ -331,6 +333,27 @@ function cycleMobileMode() {
   playerStore.setMode(nextMode);
 }
 
+watch(
+  () => session.currentUser.value,
+  (user) => {
+    if (!user) {
+      playerStore.musicDownloadEnabled = false;
+      playerStore.savedQueuesEnabled = false;
+      return;
+    }
+    void playerStore.fetchProviders();
+    if (user.role === 'guest') {
+      playerStore.musicDownloadEnabled = false;
+      playerStore.savedQueuesEnabled = false;
+    } else {
+      void playerStore.fetchBotSettings();
+      void playerStore.fetchQuality();
+      void playerStore.fetchFavorites();
+    }
+  },
+  { immediate: true },
+);
+
 onMounted(async () => {
   playerStore.loadTheme();
   connect();
@@ -338,9 +361,6 @@ onMounted(async () => {
   // Search or Playlist render hearts correctly without first visiting Home.
   // (fire-and-forget; fetchFavorites swallows the 401 when not yet logged in.)
   playerStore.fetchFavorites();
-  // Non-critical: reads savedQueuesEnabled so the nav entry can show/hide.
-  // Guests get a 403 (swallowed) → the entry stays hidden for them.
-  if (!session.isGuest.value) playerStore.fetchBotSettings();
   syncTimer = setInterval(() => playerStore.syncElapsed(), 3000);
   mobileRaf = requestAnimationFrame(updateMobileProgress);
   // Reconcile the dedicated-link scope only after the bot list is known: the

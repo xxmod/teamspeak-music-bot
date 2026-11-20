@@ -37,6 +37,13 @@
             </span>
           </span>
         </div>
+        <div v-if="rememberedDownloadQuality && !session.isGuest.value" class="account-row">
+          <span class="account-label">下载音质偏好</span>
+          <span class="account-value download-pref-row">
+            <span>{{ downloadQualityLabel(rememberedDownloadQuality) }}</span>
+            <button type="button" class="btn-sm" @click="resetDownloadQualityPreference">重置偏好</button>
+          </span>
+        </div>
       </div>
       <form class="change-pw-form" @submit.prevent="onChangeOwnPassword">
         <input v-model="ownPw.old" type="password" autocomplete="current-password" class="input" placeholder="当前密码" required />
@@ -1019,6 +1026,74 @@
           @change="savePlayKeepsQueue"
         />
       </label>
+
+      <!-- 音乐下载（仅管理员） -->
+      <template v-if="session.isAdmin.value">
+        <label class="profile-toggle behavior-toggle">
+          <div class="profile-toggle-text">
+            <div class="profile-toggle-label">启用音乐下载</div>
+            <div class="profile-toggle-hint">允许拥有「音乐下载」权限的用户从 WebUI 代理下载歌曲（仅支持网易云 / QQ 音乐 / 酷狗音乐，使用机器人共享平台账号；严格禁止下载试听片段）。流式代理会消耗服务器上下行带宽，请按带宽情况设置并发与限速。默认关闭。</div>
+          </div>
+          <input
+            v-model="musicDownloadEnabled"
+            type="checkbox"
+            class="profile-toggle-switch"
+            :disabled="musicDownloadSaving"
+            @change="saveMusicDownload"
+          />
+        </label>
+
+        <div v-if="musicDownloadEnabled" class="setting-row voice-ducking-volume">
+          <div class="setting-label">
+            <Icon icon="mdi:download-network-outline" class="setting-icon" />
+            <div>
+              <div>下载并发与限速</div>
+              <div class="voice-ducking-hint">最大同时下载数支持 1–10（默认 2）；单连接限速单位 KB/s（0 = 不限速）。</div>
+            </div>
+          </div>
+          <div class="voice-ducking-controls">
+            <div class="prefix-input-wrap">
+              <span class="voice-ducking-unit">最大并发</span>
+              <input
+                v-model.number="musicDownloadMaxConcurrent"
+                type="number"
+                min="1"
+                max="10"
+                step="1"
+                class="input input-sm"
+                style="max-width:72px"
+                :disabled="musicDownloadSaving"
+                aria-label="最大同时下载数"
+              />
+            </div>
+            <div class="prefix-input-wrap">
+              <span class="voice-ducking-unit">单连接限速</span>
+              <input
+                v-model.number="musicDownloadRateLimitKbps"
+                type="number"
+                min="0"
+                max="1048576"
+                step="64"
+                class="input input-sm"
+                style="max-width:96px"
+                :disabled="musicDownloadSaving"
+                aria-label="单连接限速"
+              />
+              <span class="voice-ducking-unit">KB/s</span>
+              <button class="btn-primary" :disabled="musicDownloadSaving" @click="saveMusicDownload">
+                {{ musicDownloadSaving ? '保存中…' : '保存设置' }}
+              </button>
+            </div>
+          </div>
+          <p
+            v-if="musicDownloadMessage"
+            class="voice-ducking-message"
+            :class="`tone-${musicDownloadMessageTone}`"
+          >
+            {{ musicDownloadMessage }}
+          </p>
+        </div>
+      </template>
     </section>
 
     <!-- Guest Mode (admin only) -->
@@ -1366,6 +1441,11 @@ import {
   type SpotifyConfigForm,
   type SpotifyStatus,
 } from '../composables/useSpotifySettings.js';
+import {
+  rememberedDownloadQuality,
+  clearRememberedDownloadQuality,
+  downloadQualityLabel,
+} from '../composables/useDownloadPreference.js';
 
 const store = usePlayerStore();
 
@@ -1950,6 +2030,18 @@ const playKeepsQueue = ref(false);
 const audioNormalizationEnabled = ref(true);
 const audioNormalizationTargetLufs = ref(-16);
 const audioNormalizationSaving = ref(false);
+// Music Download (admin-only toggle + concurrency/rate limit)
+const musicDownloadEnabled = ref(false);
+const musicDownloadMaxConcurrent = ref(2);
+const musicDownloadRateLimitKbps = ref(0);
+const musicDownloadSaving = ref(false);
+const musicDownloadMessage = ref('');
+const musicDownloadMessageTone = ref<'ok' | 'warn'>('ok');
+
+function resetDownloadQualityPreference() {
+  clearRememberedDownloadQuality();
+  store.notify('已重置下载音质偏好，下次下载将重新选择', 'info');
+}
 
 function normalizeVoiceDuckingVolume(): number {
   const raw = voiceDuckingVolumePercent.value as number | string;
@@ -1994,7 +2086,13 @@ async function loadIdleTimeout() {
       audioNormalizationEnabled.value = res.data.audioNormalization.enabled ?? true;
       audioNormalizationTargetLufs.value = res.data.audioNormalization.targetLufs ?? -16;
     }
+    if (res.data.musicDownload) {
+      musicDownloadEnabled.value = res.data.musicDownload.enabled === true;
+      musicDownloadMaxConcurrent.value = res.data.musicDownload.maxConcurrent ?? 2;
+      musicDownloadRateLimitKbps.value = res.data.musicDownload.rateLimitKbps ?? 0;
+    }
     store.savedQueuesEnabled = savedQueuesEnabled.value;
+    store.musicDownloadEnabled = musicDownloadEnabled.value;
     applyGuestModeFromServer(res.data.guestMode);
     applyAdminGroupsFromServer(res.data.adminGroups);
     applySpotifyConfig(res.data.spotify);
@@ -2096,6 +2194,40 @@ async function savePlayKeepsQueue() {
     const res = await axios.post('/api/bot/settings', { playKeepsQueue: playKeepsQueue.value });
     playKeepsQueue.value = res.data.playKeepsQueue ?? playKeepsQueue.value;
   } catch { /* ignore */ }
+}
+
+async function saveMusicDownload() {
+  if (musicDownloadSaving.value) return;
+  musicDownloadSaving.value = true;
+  musicDownloadMessage.value = '';
+  const rawMax = Math.round(Number(musicDownloadMaxConcurrent.value));
+  const maxConcurrent = Number.isFinite(rawMax) ? Math.min(10, Math.max(1, rawMax)) : 2;
+  const rawRate = Math.round(Number(musicDownloadRateLimitKbps.value));
+  const rateLimitKbps = Number.isFinite(rawRate) ? Math.min(1048576, Math.max(0, rawRate)) : 0;
+  musicDownloadMaxConcurrent.value = maxConcurrent;
+  musicDownloadRateLimitKbps.value = rateLimitKbps;
+  try {
+    const res = await axios.post('/api/bot/settings', {
+      musicDownload: {
+        enabled: musicDownloadEnabled.value,
+        maxConcurrent,
+        rateLimitKbps,
+      },
+    });
+    if (res.data?.musicDownload) {
+      musicDownloadEnabled.value = res.data.musicDownload.enabled === true;
+      musicDownloadMaxConcurrent.value = res.data.musicDownload.maxConcurrent ?? maxConcurrent;
+      musicDownloadRateLimitKbps.value = res.data.musicDownload.rateLimitKbps ?? rateLimitKbps;
+    }
+    store.musicDownloadEnabled = musicDownloadEnabled.value;
+    musicDownloadMessageTone.value = 'ok';
+    musicDownloadMessage.value = '已保存';
+  } catch {
+    musicDownloadMessageTone.value = 'warn';
+    musicDownloadMessage.value = '保存失败，请稍后重试';
+  } finally {
+    musicDownloadSaving.value = false;
+  }
 }
 
 // --- Spotify (Connect) settings (§8) ---
@@ -2594,6 +2726,7 @@ const CAPABILITIES: { token: string; label: string }[] = [
   { token: 'bot.manage', label: '机器人管理' },
   { token: 'platform.auth', label: '平台登录凭据' },
   { token: 'quality', label: '音质设置' },
+  { token: 'music.download', label: '音乐下载' },
 ];
 
 const permEditingId = ref<string | null>(null);
@@ -3668,6 +3801,11 @@ onUnmounted(() => {
 }
 .account-label { color: var(--text-secondary); }
 .account-value { color: var(--text-primary); font-weight: 500; }
+.download-pref-row {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+}
 .change-pw-form {
   display: flex; flex-direction: column; gap: 8px;
   max-width: 360px;

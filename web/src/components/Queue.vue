@@ -34,6 +34,15 @@
           <div class="queue-song-name">{{ song.name }}</div>
           <div class="queue-song-artist">{{ song.artist }}</div>
         </div>
+        <button
+          v-if="store.canDownloadSong(song)"
+          class="queue-action-btn"
+          @click.stop="store.requestDownloadSong(song)"
+          @contextmenu.prevent.stop="store.openDownloadModal(song)"
+          :title="store.downloadTooltip()"
+        >
+          <Icon icon="mdi:download" />
+        </button>
         <button v-if="can('player.queue') || guestCan('removeClear')" class="remove-btn" @click.stop="removeSong(i)" title="移除">
           <Icon icon="mdi:close" />
         </button>
@@ -186,7 +195,8 @@ async function clearAndStop() {
 
   &:hover {
     background: var(--hover-bg);
-    .remove-btn { opacity: 1; }
+    .remove-btn,
+    .queue-action-btn { opacity: 1; }
   }
 
   &.active {
@@ -212,7 +222,8 @@ async function clearAndStop() {
   color: var(--text-secondary);
 }
 
-.remove-btn {
+.remove-btn,
+.queue-action-btn {
   font-size: 14px;
   opacity: 0;
   padding: 4px;
@@ -228,7 +239,8 @@ async function clearAndStop() {
 // target reads as "I tapped to play and it deleted the song" — show it, same as
 // .song-actions in SongCard.vue.
 @media (pointer: coarse) {
-  .remove-btn {
+  .remove-btn,
+  .queue-action-btn {
     opacity: 1;
   }
 }

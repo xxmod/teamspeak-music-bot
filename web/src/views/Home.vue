@@ -186,7 +186,18 @@
           class="daily-card hover-scale"
           @click="store.playSong(song)"
         >
-          <CoverArt :url="song.coverUrl" :size="120" :radius="10" :show-shadow="true" />
+          <div class="daily-cover-wrap">
+            <CoverArt :url="song.coverUrl" :size="120" :radius="10" :show-shadow="true" />
+            <button
+              v-if="store.canDownloadSong(song)"
+              class="daily-download-btn"
+              @click.stop="store.requestDownloadSong(song)"
+              @contextmenu.prevent.stop="store.openDownloadModal(song)"
+              :title="store.downloadTooltip()"
+            >
+              <Icon icon="mdi:download" />
+            </button>
+          </div>
           <div class="daily-name">{{ song.name }}</div>
           <div class="daily-artist">{{ song.artist }}</div>
         </div>
@@ -591,6 +602,43 @@ onMounted(() => {
 .daily-card {
   cursor: pointer;
   min-width: 0;
+
+  &:hover .daily-download-btn {
+    opacity: 1;
+  }
+}
+
+.daily-cover-wrap {
+  position: relative;
+  display: inline-block;
+  max-width: 100%;
+}
+
+.daily-download-btn {
+  position: absolute;
+  right: 6px;
+  bottom: 6px;
+  width: 28px;
+  height: 28px;
+  border-radius: 50%;
+  background: rgba(0, 0, 0, 0.65);
+  color: #fff;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  font-size: 16px;
+  opacity: 0;
+  transition: opacity var(--transition-fast), background var(--transition-fast);
+
+  &:hover {
+    background: var(--color-primary);
+  }
+}
+
+@media (pointer: coarse) {
+  .daily-download-btn {
+    opacity: 1;
+  }
 }
 
 .daily-name {

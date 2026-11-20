@@ -1,7 +1,21 @@
 import { Router } from "express";
 import type { BotManager } from "../../bot/manager.js";
-import type { BotConfig, GuestModeConfig, SpotifyConfig, JellyfinConfig, GateableProvider } from "../../data/config.js";
-import { saveConfig, GATEABLE_PROVIDERS } from "../../data/config.js";
+import type {
+  BotConfig,
+  GuestModeConfig,
+  SpotifyConfig,
+  JellyfinConfig,
+  GateableProvider,
+  MusicDownloadConfig,
+} from "../../data/config.js";
+import {
+  saveConfig,
+  GATEABLE_PROVIDERS,
+  DEFAULT_MUSIC_DOWNLOAD_CONFIG,
+  MUSIC_DOWNLOAD_MAX_CONCURRENT_MIN,
+  MUSIC_DOWNLOAD_MAX_CONCURRENT_MAX,
+  MUSIC_DOWNLOAD_RATE_LIMIT_MAX_KBPS,
+} from "../../data/config.js";
 import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
 import type { AvatarStore } from "../../data/avatars.js";
@@ -55,6 +69,18 @@ export function createBotRouter(
     hasApiKey: config.jellyfin.apiKey.length > 0,
   });
 
+  const getMusicDownload = (): MusicDownloadConfig => ({
+    enabled: config.musicDownload?.enabled === true,
+    maxConcurrent:
+      typeof config.musicDownload?.maxConcurrent === "number"
+        ? config.musicDownload.maxConcurrent
+        : DEFAULT_MUSIC_DOWNLOAD_CONFIG.maxConcurrent,
+    rateLimitKbps:
+      typeof config.musicDownload?.rateLimitKbps === "number"
+        ? config.musicDownload.rateLimitKbps
+        : DEFAULT_MUSIC_DOWNLOAD_CONFIG.rateLimitKbps,
+  });
+
   router.get("/", (req, res) => {
     const all = botManager.getAllBots().map((b) => b.getStatus());
     const u = req.user!;
@@ -82,12 +108,18 @@ export function createBotRouter(
       jellyfin: maskedJellyfin(),
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
+      musicDownload: getMusicDownload(),
     });
   });
 
   // POST /api/bot/settings — 保存全局 bot 行为设置 (gated: changing global bot
   // behavior is a bot.manage operation, consistent with PR #80's permission model)
   router.post("/settings", requirePermission("bot.manage"), (req, res) => {
+    if (req.body?.musicDownload !== undefined && req.user?.role !== "admin") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+
     const {
       idleTimeoutMinutes,
       autoPauseOnEmpty,
@@ -269,6 +301,32 @@ export function createBotRouter(
       }
     }
 
+    const md = req.body?.musicDownload;
+    if (md !== undefined && md !== null && typeof md === "object" && !Array.isArray(md)) {
+      if (!config.musicDownload) {
+        config.musicDownload = { ...DEFAULT_MUSIC_DOWNLOAD_CONFIG };
+      }
+      if (typeof md.enabled === "boolean") {
+        config.musicDownload.enabled = md.enabled;
+      }
+      if (
+        typeof md.maxConcurrent === "number" &&
+        Number.isInteger(md.maxConcurrent) &&
+        md.maxConcurrent >= MUSIC_DOWNLOAD_MAX_CONCURRENT_MIN &&
+        md.maxConcurrent <= MUSIC_DOWNLOAD_MAX_CONCURRENT_MAX
+      ) {
+        config.musicDownload.maxConcurrent = md.maxConcurrent;
+      }
+      if (
+        typeof md.rateLimitKbps === "number" &&
+        Number.isInteger(md.rateLimitKbps) &&
+        md.rateLimitKbps >= 0 &&
+        md.rateLimitKbps <= MUSIC_DOWNLOAD_RATE_LIMIT_MAX_KBPS
+      ) {
+        config.musicDownload.rateLimitKbps = md.rateLimitKbps;
+      }
+    }
+
     saveConfig(configPath, config);
 
     // Hot-apply the (possibly re-pointed) Jellyfin connection to the live
@@ -319,6 +377,7 @@ export function createBotRouter(
       jellyfin: maskedJellyfin(),
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
+      musicDownload: getMusicDownload(),
     });
   });
 

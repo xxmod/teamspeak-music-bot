@@ -62,6 +62,7 @@ const QUALITY_MAP: Record<string, string> = {
   exhigh: "320",
   lossless: "flac",
   hires: "high",
+  jymaster: "high",
   "128": "128",
   "320": "320",
   flac: "flac",
@@ -701,7 +702,10 @@ export class KugouProvider implements MusicProvider {
       const backup: string[] = Array.isArray(data?.backupUrl) ? data.backupUrl : [];
       const url = urls.find(Boolean) || backup.find(Boolean);
       if (!url) return null;
-      return { url };
+      const trialDuration = data?.is_free_part === 1
+        ? (Number(data.timeLength) > 0 ? Math.round(Number(data.timeLength) / 1000) : 30)
+        : undefined;
+      return trialDuration !== undefined ? { url, trialDuration } : { url };
     } catch {
       return null;
     }

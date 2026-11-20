@@ -733,4 +733,108 @@ describe("loadConfig error handling", () => {
       targetLufs: -14,
     });
   });
+
+  it("defaults musicDownload to disabled, maxConcurrent 2, rateLimitKbps 0", () => {
+    const c = getDefaultConfig();
+    expect(c.musicDownload).toEqual({
+      enabled: false,
+      maxConcurrent: 2,
+      rateLimitKbps: 0,
+    });
+  });
+
+  it("fills musicDownload defaults for legacy and partial configs", () => {
+    const dir = makeTmpDir();
+    const legacyPath = join(dir, "legacy-md.json");
+    writeFileSync(legacyPath, JSON.stringify({ webPort: 3000 }));
+    expect(loadConfig(legacyPath).musicDownload).toEqual({
+      enabled: false,
+      maxConcurrent: 2,
+      rateLimitKbps: 0,
+    });
+
+    const partialPath = join(dir, "partial-md.json");
+    writeFileSync(partialPath, JSON.stringify({ musicDownload: { enabled: true } }));
+    expect(loadConfig(partialPath).musicDownload).toEqual({
+      enabled: true,
+      maxConcurrent: 2,
+      rateLimitKbps: 0,
+    });
+  });
+
+  it("preserves valid boundary values for musicDownload", () => {
+    const dir = makeTmpDir();
+    const cases = [
+      { enabled: true, maxConcurrent: 1, rateLimitKbps: 0 },
+      { enabled: false, maxConcurrent: 10, rateLimitKbps: 1024 },
+      { enabled: true, maxConcurrent: 5, rateLimitKbps: 1048576 },
+    ];
+    cases.forEach((musicDownload, idx) => {
+      const path = join(dir, `md-valid-${idx}.json`);
+      writeFileSync(path, JSON.stringify({ musicDownload }));
+      expect(loadConfig(path).musicDownload).toEqual(musicDownload);
+    });
+  });
+
+  it("strictly sanitizes malformed musicDownload values", () => {
+    const dir = makeTmpDir();
+    const malformed: Array<{ name: string; json: string; expected: { enabled: boolean; maxConcurrent: number; rateLimitKbps: number } }> = [
+      {
+        name: "null-block",
+        json: JSON.stringify({ musicDownload: null }),
+        expected: { enabled: false, maxConcurrent: 2, rateLimitKbps: 0 },
+      },
+      {
+        name: "array-block",
+        json: JSON.stringify({ musicDownload: [true, 3, 500] }),
+        expected: { enabled: false, maxConcurrent: 2, rateLimitKbps: 0 },
+      },
+      {
+        name: "non-boolean-enabled",
+        json: JSON.stringify({ musicDownload: { enabled: "yes", maxConcurrent: 4, rateLimitKbps: 512 } }),
+        expected: { enabled: false, maxConcurrent: 4, rateLimitKbps: 512 },
+      },
+      {
+        name: "float-maxConcurrent",
+        json: JSON.stringify({ musicDownload: { enabled: true, maxConcurrent: 2.5, rateLimitKbps: 512 } }),
+        expected: { enabled: true, maxConcurrent: 2, rateLimitKbps: 512 },
+      },
+      {
+        name: "zero-maxConcurrent",
+        json: JSON.stringify({ musicDownload: { enabled: true, maxConcurrent: 0, rateLimitKbps: 512 } }),
+        expected: { enabled: true, maxConcurrent: 2, rateLimitKbps: 512 },
+      },
+      {
+        name: "above-maxConcurrent",
+        json: JSON.stringify({ musicDownload: { enabled: true, maxConcurrent: 11, rateLimitKbps: 512 } }),
+        expected: { enabled: true, maxConcurrent: 2, rateLimitKbps: 512 },
+      },
+      {
+        name: "negative-rateLimit",
+        json: JSON.stringify({ musicDownload: { enabled: true, maxConcurrent: 3, rateLimitKbps: -10 } }),
+        expected: { enabled: true, maxConcurrent: 3, rateLimitKbps: 0 },
+      },
+      {
+        name: "float-rateLimit",
+        json: JSON.stringify({ musicDownload: { enabled: true, maxConcurrent: 3, rateLimitKbps: 128.5 } }),
+        expected: { enabled: true, maxConcurrent: 3, rateLimitKbps: 0 },
+      },
+      {
+        name: "above-rateLimit",
+        json: JSON.stringify({ musicDownload: { enabled: true, maxConcurrent: 3, rateLimitKbps: 1048577 } }),
+        expected: { enabled: true, maxConcurrent: 3, rateLimitKbps: 0 },
+      },
+      {
+        name: "infinity-rateLimit",
+        json: '{"musicDownload":{"enabled":true,"maxConcurrent":3,"rateLimitKbps":1e309}}',
+        expected: { enabled: true, maxConcurrent: 3, rateLimitKbps: 0 },
+      },
+    ];
+
+    for (const tc of malformed) {
+      const path = join(dir, `md-${tc.name}.json`);
+      writeFileSync(path, tc.json);
+      expect(loadConfig(path).musicDownload).toEqual(tc.expected);
+    }
+  });
 });

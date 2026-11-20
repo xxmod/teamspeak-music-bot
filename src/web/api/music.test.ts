@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, beforeEach, afterEach } from "vitest";
+import http from "node:http";
 import express from "express";
 import cookieParser from "cookie-parser";
 import request from "supertest";
@@ -867,6 +868,281 @@ describe("music router GET /recommend/playlists user cookies", () => {
     const res = await request(app).get("/api/music/recommend/playlists?platform=netease");
     expect(res.status).toBe(200);
     expect(netease.getRecommendPlaylists).toHaveBeenCalledWith(undefined);
+  });
+});
+
+describe("music router download endpoints", () => {
+  let upstreamServer: http.Server | null = null;
+  let upstreamUrl = "";
+  const audioPayload = Buffer.from("fLaC-test-stream-bytes-hello-world");
+  let onSlowStart: (() => void) | null = null;
+  let releaseSlow: (() => void) | null = null;
+
+  beforeEach(async () => {
+    onSlowStart = null;
+    releaseSlow = null;
+    upstreamServer = http.createServer((req, res) => {
+      if (req.url?.includes("slow")) {
+        res.writeHead(200, { "Content-Type": "audio/mpeg", "Content-Length": "1024" });
+        releaseSlow = () => {
+          if (!res.destroyed) res.end(Buffer.alloc(1024, 0x61));
+        };
+        onSlowStart?.();
+        return;
+      }
+      res.writeHead(200, {
+        "Content-Type": "audio/flac",
+        "Content-Length": String(audioPayload.length),
+      });
+      res.end(audioPayload);
+    });
+    await new Promise<void>((resolve) => upstreamServer!.listen(0, "127.0.0.1", () => resolve()));
+    const addr = upstreamServer.address() as { port: number };
+    upstreamUrl = `http://127.0.0.1:${addr.port}/song.flac`;
+  });
+
+  afterEach(async () => {
+    if (upstreamServer) {
+      await new Promise<void>((resolve) => upstreamServer!.close(() => resolve()));
+      upstreamServer = null;
+    }
+  });
+
+  function mountDownloadApp(options: {
+    config?: BotConfig;
+    user?: { id: string; username: string; role: "admin" | "member" | "guest"; capabilities?: Set<string> };
+    netease?: Partial<MusicProvider>;
+    qq?: Partial<MusicProvider>;
+    kugou?: Partial<MusicProvider>;
+  } = {}) {
+    const cfg = options.config ?? {
+      ...getDefaultConfig(),
+      musicDownload: { enabled: true, maxConcurrent: 2, rateLimitKbps: 0 },
+    };
+    const netease: MusicProvider = {
+      platform: "netease",
+      getQuality: () => "exhigh",
+      getSongUrl: vi.fn().mockResolvedValue({ url: upstreamUrl }),
+      getSongDetail: vi.fn().mockResolvedValue({ id: "1", name: "晴天", artist: "周杰伦", album: "", duration: 269, coverUrl: "", platform: "netease" }),
+      ...options.netease,
+    } as unknown as MusicProvider;
+    const qq: MusicProvider = {
+      platform: "qq",
+      getQuality: () => "exhigh",
+      getSongUrl: vi.fn().mockResolvedValue({ url: upstreamUrl }),
+      getSongDetail: vi.fn().mockResolvedValue({ id: "2", name: "稻香", artist: "周杰伦", album: "", duration: 220, coverUrl: "", platform: "qq" }),
+      ...options.qq,
+    } as unknown as MusicProvider;
+    const kugou: MusicProvider = {
+      platform: "kugou",
+      getQuality: () => "128",
+      getSongUrl: vi.fn().mockResolvedValue({ url: upstreamUrl }),
+      getSongDetail: vi.fn().mockResolvedValue({ id: "h|1|2", name: "未知歌曲", artist: "未知歌手", album: "", duration: 0, coverUrl: "", platform: "kugou" }),
+      ...options.kugou,
+    } as unknown as MusicProvider;
+
+    const router = createMusicRouter(
+      netease,
+      qq,
+      fakeProvider("bilibili"),
+      pino({ level: "silent" }),
+      fakeProvider("local"),
+      cfg,
+      kugou,
+      fakeProvider("spotify"),
+      fakeProvider("jellyfin"),
+    );
+
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).user = options.user ?? {
+        id: "u1",
+        username: "alice",
+        role: "member",
+        capabilities: new Set(["music.download"]),
+      };
+      next();
+    });
+    app.use("/api/music", router);
+    return { app, netease, qq, kugou, cfg };
+  }
+
+  it("rejects prepare and direct download with 403 when musicDownload is disabled", async () => {
+    const cfg = getDefaultConfig(); // enabled: false by default
+    const { app } = mountDownloadApp({ config: cfg });
+    const prep = await request(app).post("/api/music/download/prepare").send({ platform: "netease", id: "1" });
+    expect(prep.status).toBe(403);
+    const direct = await request(app).get("/api/music/download?platform=netease&id=1");
+    expect(direct.status).toBe(403);
+  });
+
+  it("rejects unsupported platforms and disabled enabledProviders with 400", async () => {
+    const { app } = mountDownloadApp();
+    for (const p of ["bilibili", "youtube", "jellyfin", "local", "spotify"]) {
+      const res = await request(app).post("/api/music/download/prepare").send({ platform: p, id: "1" });
+      expect(res.status).toBe(400);
+    }
+
+    const cfg = getDefaultConfig();
+    cfg.musicDownload.enabled = true;
+    cfg.enabledProviders = ["netease"]; // qq disabled
+    const { app: gatedApp } = mountDownloadApp({ config: cfg });
+    const qqRes = await request(gatedApp).post("/api/music/download/prepare").send({ platform: "qq", id: "1" });
+    expect(qqRes.status).toBe(400);
+  });
+
+  it("rejects invalid quality tiers with 400", async () => {
+    const { app } = mountDownloadApp();
+    const res = await request(app).post("/api/music/download/prepare").send({
+      platform: "netease",
+      id: "1",
+      quality: "bogus",
+    });
+    expect(res.status).toBe(400);
+  });
+
+  it("strictly blocks trial fragments (trialDuration present) with 403", async () => {
+    const { app } = mountDownloadApp({
+      netease: {
+        getSongUrl: vi.fn().mockResolvedValue({ url: upstreamUrl, trialDuration: 30 }),
+      },
+    });
+    const prep = await request(app).post("/api/music/download/prepare").send({
+      platform: "netease",
+      id: "1",
+      quality: "lossless",
+    });
+    expect(prep.status).toBe(403);
+    expect(prep.body.error).toContain("30");
+
+    const direct = await request(app).get("/api/music/download?platform=netease&id=1");
+    expect(direct.status).toBe(403);
+  });
+
+  it("returns 404 when provider returns no download URL", async () => {
+    const { app } = mountDownloadApp({
+      qq: { getSongUrl: vi.fn().mockResolvedValue(null) },
+    });
+    const res = await request(app).post("/api/music/download/prepare").send({ platform: "qq", id: "2" });
+    expect(res.status).toBe(404);
+  });
+
+  it("completes prepare -> stream flow with Chinese filename header and rejects reuse/cross-user", async () => {
+    let activeUser = {
+      id: "u1",
+      username: "alice",
+      role: "member" as const,
+      capabilities: new Set(["music.download"]),
+    };
+    const cfg = getDefaultConfig();
+    cfg.musicDownload = { enabled: true, maxConcurrent: 2, rateLimitKbps: 0 };
+    const netease: MusicProvider = {
+      platform: "netease",
+      getQuality: () => "exhigh",
+      getSongUrl: vi.fn().mockResolvedValue({ url: upstreamUrl }),
+      getSongDetail: vi.fn().mockResolvedValue({ id: "1", name: "晴天", artist: "周杰伦", album: "", duration: 269, coverUrl: "", platform: "netease" }),
+    } as unknown as MusicProvider;
+
+    const router = createMusicRouter(
+      netease,
+      fakeProvider("qq"),
+      fakeProvider("bilibili"),
+      pino({ level: "silent" }),
+      undefined,
+      cfg,
+      fakeProvider("kugou"),
+    );
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as any).user = activeUser;
+      next();
+    });
+    app.use("/api/music", router);
+
+    const prep = await request(app).post("/api/music/download/prepare").send({
+      platform: "netease",
+      id: "1",
+      quality: "lossless",
+    });
+    expect(prep.status).toBe(200);
+    expect(prep.body.filename).toBe("周杰伦 - 晴天.flac");
+    expect(prep.body.ext).toBe(".flac");
+    expect(prep.body.token).toBeTruthy();
+
+    // Another user cannot consume u1's ticket.
+    activeUser = { id: "u2", username: "bob", role: "member", capabilities: new Set(["music.download"]) };
+    const wrongUserRes = await request(app).get(`/api/music/download/stream/${prep.body.token}`);
+    expect(wrongUserRes.status).toBe(404);
+
+    // u1 can consume it once and receives the exact audio stream + RFC 5987 header.
+    activeUser = { id: "u1", username: "alice", role: "member", capabilities: new Set(["music.download"]) };
+    const streamRes = await request(app)
+      .get(`/api/music/download/stream/${prep.body.token}`)
+      .buffer(true)
+      .parse((res, cb) => {
+        const chunks: Buffer[] = [];
+        res.on("data", (c: Buffer) => chunks.push(c));
+        res.on("end", () => cb(null, Buffer.concat(chunks)));
+      });
+    expect(streamRes.status).toBe(200);
+    expect(streamRes.body).toEqual(audioPayload);
+    expect(streamRes.headers["content-disposition"]).toContain(encodeURIComponent("周杰伦 - 晴天.flac"));
+
+    // Ticket is one-time use.
+    const reuseRes = await request(app).get(`/api/music/download/stream/${prep.body.token}`);
+    expect(reuseRes.status).toBe(404);
+  });
+
+  it("supports single-step GET /download and preserves explicit kugou name/artist", async () => {
+    const { app } = mountDownloadApp();
+    const res = await request(app)
+      .get("/api/music/download")
+      .query({ platform: "kugou", id: "h|1|2", quality: "jymaster", name: "告白气球", artist: "周杰伦" })
+      .buffer(true)
+      .parse((r, cb) => {
+        const chunks: Buffer[] = [];
+        r.on("data", (c: Buffer) => chunks.push(c));
+        r.on("end", () => cb(null, Buffer.concat(chunks)));
+      });
+
+    expect(res.status).toBe(200);
+    expect(res.body).toEqual(audioPayload);
+    expect(res.headers["content-disposition"]).toContain(encodeURIComponent("周杰伦 - 告白气球.flac"));
+  });
+
+  it("returns 429 when maxConcurrent download slots are full", async () => {
+    const addr = upstreamServer!.address() as { port: number };
+    const slowUrl = `http://127.0.0.1:${addr.port}/slow.mp3`;
+    const cfg = getDefaultConfig();
+    cfg.musicDownload = { enabled: true, maxConcurrent: 1, rateLimitKbps: 0 };
+    const { app } = mountDownloadApp({
+      config: cfg,
+      netease: { getSongUrl: vi.fn().mockResolvedValue({ url: slowUrl }) },
+    });
+
+    const slowStarted = new Promise<void>((resolve) => {
+      onSlowStart = resolve;
+    });
+    const firstPromise = request(app)
+      .get("/api/music/download?platform=netease&id=1")
+      .then((res) => res);
+    await slowStarted;
+
+    const secondRes = await request(app).get("/api/music/download?platform=netease&id=1");
+    expect(secondRes.status).toBe(429);
+
+    const prepRes = await request(app).post("/api/music/download/prepare").send({ platform: "netease", id: "1" });
+    expect(prepRes.status).toBe(429);
+
+    releaseSlow!();
+    const firstRes = await firstPromise;
+    expect(firstRes.status).toBe(200);
+
+    // Slot released after completion.
+    const afterRes = await request(app).post("/api/music/download/prepare").send({ platform: "netease", id: "1" });
+    expect(afterRes.status).toBe(200);
   });
 });
 

@@ -2,6 +2,10 @@ import { defineStore } from 'pinia';
 import axios from 'axios';
 import { resolveScopedBot } from './scope.js';
 import { useSession } from '../composables/useSession.js';
+import {
+  downloadQualityLabel,
+  rememberedDownloadQuality,
+} from '../composables/useDownloadPreference.js';
 
 export interface Song {
   id: string;
@@ -138,6 +142,16 @@ export const usePlayerStore = defineStore('player', {
     // and the /saved-queues page. Fetched from /api/bot/settings (non-guest).
     savedQueuesEnabled: false,
 
+    // Admin-controlled music proxy download gate + cached platform playback qualities.
+    musicDownloadEnabled: false,
+    platformQuality: { netease: 'exhigh', qq: 'exhigh', kugou: '128' } as Record<string, string>,
+    downloadModal: {
+      open: false,
+      song: null as Song | null,
+      loading: false,
+    },
+    downloadingSongKey: null as string | null,
+
     // Home page cache, split by source
     recommendPlaylists: { netease: [] as PlaylistItem[], qq: [] as PlaylistItem[], kugou: [] as PlaylistItem[], spotify: [] as PlaylistItem[] },
     dailySongs:         { netease: [] as Song[],         qq: [] as Song[],         kugou: [] as Song[], spotify: [] as Song[] },
@@ -224,6 +238,18 @@ export const usePlayerStore = defineStore('player', {
     /** Whether a source is enabled server-side (enabledProviders gate). */
     sourceEnabled(): (platform: string) => boolean {
       return (platform: string) => this.enabledProviders.includes(platform);
+    },
+    /** Whether the current user can download a given song from WebUI. */
+    canDownloadSong(): (song: Song | null | undefined) => boolean {
+      return (song: Song | null | undefined) => {
+        const session = useSession();
+        if (session.isGuest.value || !session.can('music.download')) return false;
+        if (!this.musicDownloadEnabled || !song) return false;
+        if (song.platform !== 'netease' && song.platform !== 'qq' && song.platform !== 'kugou') {
+          return false;
+        }
+        return this.enabledProviders.includes(song.platform);
+      };
     },
   },
 
@@ -808,8 +834,87 @@ export const usePlayerStore = defineStore('player', {
       try {
         const res = await axios.get('/api/bot/settings');
         this.savedQueuesEnabled = res.data?.savedQueuesEnabled === true;
+        this.musicDownloadEnabled = res.data?.musicDownload?.enabled === true;
       } catch {
         // not critical (guests 403; keep previous value otherwise)
+      }
+    },
+
+    async fetchQuality() {
+      try {
+        const res = await axios.get('/api/music/quality');
+        if (res.data && typeof res.data === 'object') {
+          this.platformQuality = {
+            ...this.platformQuality,
+            ...res.data,
+          };
+        }
+      } catch {
+        // Guests get 403; keep defaults
+      }
+    },
+
+    downloadTooltip(): string {
+      const pref = rememberedDownloadQuality.value;
+      if (pref) {
+        return `下载 (${downloadQualityLabel(pref)}；右键重选音质)`;
+      }
+      return '下载歌曲（右键可选择音质）';
+    },
+
+    openDownloadModal(song: Song) {
+      if (!this.canDownloadSong(song)) return;
+      this.downloadModal.song = song;
+      this.downloadModal.open = true;
+      void this.fetchQuality();
+    },
+
+    closeDownloadModal() {
+      if (this.downloadModal.loading) return;
+      this.downloadModal.open = false;
+      this.downloadModal.song = null;
+    },
+
+    async requestDownloadSong(song: Song) {
+      if (!this.canDownloadSong(song)) return;
+      const remembered = rememberedDownloadQuality.value;
+      if (remembered) {
+        await this.executeDownload(song, remembered);
+      } else {
+        this.openDownloadModal(song);
+      }
+    },
+
+    async executeDownload(song: Song, quality: string) {
+      const songKey = `${song.platform}:${song.id}`;
+      if (this.downloadingSongKey === songKey) return;
+      this.downloadingSongKey = songKey;
+      this.downloadModal.loading = true;
+      try {
+        const res = await axios.post('/api/music/download/prepare', {
+          platform: song.platform,
+          id: song.id,
+          quality,
+          name: song.name,
+          artist: song.artist,
+        });
+        const { token, filename } = res.data as { token: string; filename: string };
+        const a = document.createElement('a');
+        a.href = `/api/music/download/stream/${encodeURIComponent(token)}`;
+        a.download = filename;
+        a.style.display = 'none';
+        document.body.appendChild(a);
+        a.click();
+        document.body.removeChild(a);
+        this.notify(`已开始下载：${filename}`, 'success');
+        this.downloadModal.open = false;
+        this.downloadModal.song = null;
+      } catch (err: any) {
+        const msg = err?.response?.data?.error || '下载失败，请稍后重试';
+        this.notify(msg, 'error');
+      } finally {
+        this.downloadingSongKey = null;
+        this.downloadModal.loading = false;
       }
     },
 

@@ -29,6 +29,15 @@
       <button v-if="showAdd" class="action-btn" @click.stop="$emit('add')" title="添加到队列">
         <Icon icon="mdi:playlist-plus" />
       </button>
+      <button
+        v-if="showDownload"
+        class="action-btn"
+        @click.stop="store.requestDownloadSong(song)"
+        @contextmenu.prevent.stop="store.openDownloadModal(song)"
+        :title="store.downloadTooltip()"
+      >
+        <Icon icon="mdi:download" />
+      </button>
     </div>
   </div>
 </template>
@@ -37,19 +46,21 @@
 import { computed } from 'vue';
 import { Icon } from '@iconify/vue';
 import CoverArt from './CoverArt.vue';
-import { Song } from '../stores/player.js';
+import { Song, usePlayerStore } from '../stores/player.js';
 import { useSession } from '../composables/useSession.js';
 
-defineProps<{
+const props = defineProps<{
   song: Song;
   index: number;
   active?: boolean;
 }>();
 
+const store = usePlayerStore();
 const { can, guestCan } = useSession();
 const showPlay = computed(() => can('player.control') || guestCan('playNow'));
 const showPlayNext = computed(() => can('player.control') || guestCan('playNext'));
 const showAdd = computed(() => can('player.queue') || guestCan('addToQueue'));
+const showDownload = computed(() => store.canDownloadSong(props.song));
 
 const emit = defineEmits<{
   play: [];

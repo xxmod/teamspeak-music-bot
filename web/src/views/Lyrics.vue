@@ -13,6 +13,16 @@
           <div class="song-name">{{ currentSong.name }}</div>
           <div class="song-artist">{{ currentSong.artist }}</div>
         </div>
+        <button
+          v-if="store.canDownloadSong(currentSong)"
+          class="lyrics-download-btn"
+          @click="store.requestDownloadSong(currentSong)"
+          @contextmenu.prevent="store.openDownloadModal(currentSong)"
+          :title="store.downloadTooltip()"
+        >
+          <Icon icon="mdi:download" />
+          下载歌曲
+        </button>
       </div>
 
       <div class="lyrics-right">
@@ -250,6 +260,23 @@ onUnmounted(() => {
 .song-artist {
   font-size: 14px;
   color: rgba(255, 255, 255, 0.6);
+}
+
+.lyrics-download-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.14);
+  color: white;
+  font-size: 13px;
+  font-weight: 500;
+  transition: background var(--transition-fast);
+
+  &:hover {
+    background: var(--color-primary);
+  }
 }
 
 .lyrics-right {

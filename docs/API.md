@@ -42,7 +42,7 @@ API Key 没有自动到期时间,可在设置页随时吊销。删除账户会�
 | 公开 | 无需认证 |
 | 已认证 | 任意登录用户 / 有效 API Key |
 | 非游客 | API Key 用户恒满足(guest session 除外) |
-| `player.control` / `player.queue` / `bot.manage` / `platform.auth` / `quality` | 需要账户持有对应能力;管理员恒通过 |
+| `player.control` / `player.queue` / `bot.manage` / `platform.auth` / `quality` / `music.download` | 需要账户持有对应能力;管理员恒通过 |
 | 机器人访问 | 成员只能操作被授予的机器人(账户权限中的 bot 范围),管理员不限 |
 | 管理员 | 仅 `role=admin` |
 
@@ -168,7 +168,8 @@ interface BotStatus {
   "defaultPlatform": "netease",      // null/"" 清除
   "guestMode": { "enabled": false, "bots": "all", "permissions": { "…": true } },
   "spotify":     { "enabled": false, "clientId": "…", "clientSecret": "…", "backend": "auto", "bitrate": 160, "deviceName": "…" },
-  "jellyfin":    { "serverUrl": "…", "authMode": "userpass", "username": "…", "password": "…" }
+  "jellyfin":    { "serverUrl": "…", "authMode": "userpass", "username": "…", "password": "…" },
+  "musicDownload": { "enabled": false, "maxConcurrent": 2, "rateLimitKbps": 0 } // 仅管理员可修改
 }
 // 返回:与 GET /settings 相同结构(spotify.clientSecret / jellyfin.password 永不回传,仅 hasClientSecret / hasPassword 布尔)
 ```
@@ -275,6 +276,18 @@ curl -X POST -H "X-API-Key: $KEY" -H "x-filename: theme.mp3" \
   -H "Content-Type: application/octet-stream" \
   --data-binary @theme.mp3 http://127.0.0.1:3000/api/music/local/upload
 ```
+
+### 音乐下载
+
+需非游客且持有 `music.download` 能力,且管理员已在设置中启用 `musicDownload.enabled`。仅支持已启用的在线音源 `netease` / `qq` / `kugou`,使用机器人共享平台 Cookie;严格禁止下载试听片段(`trialDuration` 存在时返回 `403`)。并发超出 `maxConcurrent` 返回 `429`。
+
+| 方法 | 路径 | 参数 | 返回 |
+|------|------|------|------|
+| POST | `/download/prepare` | JSON `{ platform, id, quality?, name?, artist? }` | `{ token, filename, ext, quality, platform }`(30 秒一次性下载票据,绑定当前用户) |
+| GET | `/download/stream/:token` | 路径参数 `token` | 代理流式音频(`Content-Disposition: attachment` 按 `歌手 - 歌曲名.ext` 命名) |
+| GET | `/download` | query `platform`、`id`、`quality?`、`name?`、`artist?` | 单步代理流式音频(供脚本 / API Key 调用) |
+
+常见错误:`400`(不支持平台 / 音源未启用 / 非法音质)、`403`(未开启下载功能 / 仅试听片段 / 无 `music.download` 能力)、`404`(无可用下载地址或票据失效)、`429`(达到最大同时下载数)。
 
 ---
 

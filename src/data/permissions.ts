@@ -6,6 +6,7 @@ export const CAPABILITIES = [
   "bot.manage",
   "platform.auth",
   "quality",
+  "music.download",
 ] as const;
 export type Capability = (typeof CAPABILITIES)[number];
 

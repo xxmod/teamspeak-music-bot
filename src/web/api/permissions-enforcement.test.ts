@@ -8,6 +8,7 @@ import { createAuthRouter } from "./auth.js";
 import { createMusicRouter } from "./music.js";
 import { createFavoritesRouter } from "./favorites.js";
 import { requireNotGuest } from "../middleware/requireNotGuest.js";
+import { getDefaultConfig } from "../../data/config.js";
 
 const logger = pino({ level: "silent" });
 
@@ -456,5 +457,48 @@ describe("favorites are denied to guests", () => {
   it("NOT 403 for a member on GET /api/favorites", async () => {
     const app = makeFavoritesApp(member([], "all"));
     expect((await request(app).get("/api/favorites")).status).not.toBe(403);
+  });
+});
+
+function makeDownloadApp(user: any) {
+  const app = express();
+  app.use(express.json());
+  app.use((req, _res, next) => { (req as any).user = user; next(); });
+  const provider = makeProvider();
+  const cfg = getDefaultConfig();
+  cfg.musicDownload = { enabled: true, maxConcurrent: 2, rateLimitKbps: 0 };
+  app.use("/api/music", createMusicRouter(provider, provider, provider, logger, undefined, cfg));
+  return app;
+}
+
+describe("music.download permission enforcement", () => {
+  it("403 for member WITHOUT music.download on prepare, stream, and direct download", async () => {
+    const app = makeDownloadApp(member(["player.control", "player.queue"], "all"));
+    expect((await request(app).post("/api/music/download/prepare").send({ platform: "netease", id: "1" })).status).toBe(403);
+    expect((await request(app).get("/api/music/download/stream/tok")).status).toBe(403);
+    expect((await request(app).get("/api/music/download?platform=netease&id=1")).status).toBe(403);
+  });
+
+  it("403 for guest on download endpoints even with all guest flags enabled", async () => {
+    const app = makeDownloadApp(guest({
+      addToQueue: true, playNext: true, playNow: true, skip: true,
+      transport: true, removeClear: true, playMode: true, playCollection: true,
+    }));
+    expect((await request(app).post("/api/music/download/prepare").send({ platform: "netease", id: "1" })).status).toBe(403);
+    expect((await request(app).get("/api/music/download/stream/tok")).status).toBe(403);
+    expect((await request(app).get("/api/music/download?platform=netease&id=1")).status).toBe(403);
+  });
+
+  it("allows member WITH music.download past permission gate (reaches validation 400)", async () => {
+    const app = makeDownloadApp(member(["music.download"], "all"));
+    expect((await request(app).post("/api/music/download/prepare").send({ platform: "netease" })).status).toBe(400);
+    expect((await request(app).get("/api/music/download?platform=netease")).status).toBe(400);
+    expect((await request(app).get("/api/music/download/stream/missing")).status).toBe(404);
+  });
+
+  it("allows admin past permission gate", async () => {
+    const app = makeDownloadApp(admin);
+    expect((await request(app).post("/api/music/download/prepare").send({ platform: "netease" })).status).toBe(400);
+    expect((await request(app).get("/api/music/download?platform=netease")).status).toBe(400);
   });
 });

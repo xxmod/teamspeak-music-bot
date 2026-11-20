@@ -251,3 +251,30 @@ describe("parseKugouCookie", () => {
     expect(parseKugouCookie("invalid; ; =value; key=")).toEqual({ key: "" });
   });
 });
+
+describe("KugouProvider.getSongUrl quality and trial mapping", () => {
+  it("maps jymaster to 'high' in /v5/url request", async () => {
+    const p = new KugouProvider();
+    p.setCookie("dfid=testdfid");
+    const reqSpy = vi.fn().mockResolvedValue({ url: ["https://cdn.example/song.flac"] });
+    (p as any).request = reqSpy;
+
+    const res = await p.getSongUrl("abc123|1|2", "jymaster");
+    expect(res).toEqual({ url: "https://cdn.example/song.flac" });
+    expect(reqSpy).toHaveBeenCalledTimes(1);
+    expect(reqSpy.mock.calls[0][0].params.quality).toBe("high");
+  });
+
+  it("reports trialDuration when /v5/url unexpectedly returns is_free_part === 1", async () => {
+    const p = new KugouProvider();
+    p.setCookie("dfid=testdfid");
+    (p as any).request = vi.fn().mockResolvedValue({
+      url: ["https://cdn.example/trial.mp3"],
+      is_free_part: 1,
+      timeLength: 60000,
+    });
+
+    const res = await p.getSongUrl("abc123|1|2", "exhigh");
+    expect(res).toEqual({ url: "https://cdn.example/trial.mp3", trialDuration: 60 });
+  });
+});

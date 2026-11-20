@@ -97,6 +97,15 @@
             class="volume-slider"
           />
         </template>
+        <button
+          v-if="currentSong && store.canDownloadSong(currentSong)"
+          class="control-btn"
+          @click="store.requestDownloadSong(currentSong)"
+          @contextmenu.prevent="store.openDownloadModal(currentSong)"
+          :title="store.downloadTooltip()"
+        >
+          <Icon icon="mdi:download" />
+        </button>
         <button class="control-btn" :class="{ active: showQueue }" @click="showQueue = !showQueue">
           <Icon icon="mdi:playlist-music" />
         </button>

@@ -826,3 +826,89 @@ describe("bot router /settings jellyfin block + enabledProviders", () => {
     expect(config.defaultPlatform).toBeNull();
   });
 });
+
+describe("bot router /settings musicDownload block + admin-only enforcement", () => {
+  let tmpDir: string;
+  let configPath: string;
+  let config: BotConfig;
+  let botDb: BotDatabase;
+
+  beforeEach(() => {
+    botDb = createDatabase(":memory:");
+    tmpDir = mkdtempSync(join(tmpdir(), "botsettings-md-"));
+    configPath = join(tmpDir, "config.json");
+    config = getDefaultConfig();
+  });
+
+  afterEach(() => {
+    botDb.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function mountBot(user: { role: "admin" | "member" | "guest"; capabilities?: Set<string> }): express.Express {
+    const fakeManager = { getAllBots: () => [] } as unknown as BotManager;
+    const avatarStore = createAvatarStore(tmpDir);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as { user?: unknown }).user = user;
+      next();
+    });
+    app.use(
+      "/api/bot",
+      createBotRouter(fakeManager, config, configPath, pino({ level: "silent" }), botDb, avatarStore),
+    );
+    return app;
+  }
+
+  it("GET /settings returns default musicDownload settings", async () => {
+    const res = await request(mountBot({ role: "admin" })).get("/api/bot/settings");
+    expect(res.status).toBe(200);
+    expect(res.body.musicDownload).toEqual({
+      enabled: false,
+      maxConcurrent: 2,
+      rateLimitKbps: 0,
+    });
+  });
+
+  it("admin can update and persist musicDownload settings, ignoring out-of-range fields", async () => {
+    const app = mountBot({ role: "admin" });
+    const res = await request(app).post("/api/bot/settings").send({
+      musicDownload: { enabled: true, maxConcurrent: 5, rateLimitKbps: 512 },
+    });
+    expect(res.status).toBe(200);
+    expect(res.body.musicDownload).toEqual({
+      enabled: true,
+      maxConcurrent: 5,
+      rateLimitKbps: 512,
+    });
+    const onDisk = JSON.parse(readFileSync(configPath, "utf-8"));
+    expect(onDisk.musicDownload).toEqual({
+      enabled: true,
+      maxConcurrent: 5,
+      rateLimitKbps: 512,
+    });
+
+    const badRes = await request(app).post("/api/bot/settings").send({
+      musicDownload: { enabled: "nope", maxConcurrent: 99, rateLimitKbps: -5 },
+    });
+    expect(badRes.status).toBe(200);
+    expect(badRes.body.musicDownload).toEqual({
+      enabled: true,
+      maxConcurrent: 5,
+      rateLimitKbps: 512,
+    });
+  });
+
+  it("rejects non-admin member even WITH bot.manage from changing musicDownload", async () => {
+    const memberApp = mountBot({ role: "member", capabilities: new Set(["bot.manage"]) });
+    const res = await request(memberApp).post("/api/bot/settings").send({
+      idleTimeoutMinutes: 10,
+      musicDownload: { enabled: true, maxConcurrent: 8 },
+    });
+    expect(res.status).toBe(403);
+    expect(config.musicDownload.enabled).toBe(false);
+    expect(config.musicDownload.maxConcurrent).toBe(2);
+    expect(config.idleTimeoutMinutes).toBe(0);
+  });
+});

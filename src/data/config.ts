@@ -66,6 +66,25 @@ export interface AudioNormalizationConfig {
   targetLufs: number;
 }
 
+export interface MusicDownloadConfig {
+  /** Admin-controlled master toggle for music proxy downloads (default false). */
+  enabled: boolean;
+  /** Maximum concurrent proxy downloads server-wide (1-10, default 2). */
+  maxConcurrent: number;
+  /** Per-connection download speed limit in KB/s (0 = unlimited, default 0). */
+  rateLimitKbps: number;
+}
+
+export const MUSIC_DOWNLOAD_MAX_CONCURRENT_MIN = 1;
+export const MUSIC_DOWNLOAD_MAX_CONCURRENT_MAX = 10;
+export const MUSIC_DOWNLOAD_RATE_LIMIT_MAX_KBPS = 1048576;
+
+export const DEFAULT_MUSIC_DOWNLOAD_CONFIG: MusicDownloadConfig = {
+  enabled: false,
+  maxConcurrent: 2,
+  rateLimitKbps: 0,
+};
+
 /**
  * Providers gated by `enabledProviders`. Not listed here:
  *  - "local"   → governed by the existing `localAudioEnabled` flag
@@ -176,6 +195,10 @@ export interface BotConfig {
    * Loudness normalization (EBU R128 / loudnorm) pre-analysis and gain leveling.
    */
   audioNormalization: AudioNormalizationConfig;
+  /**
+   * Browser proxy music download settings (admin-controlled, default disabled).
+   */
+  musicDownload: MusicDownloadConfig;
 }
 
 export function getDefaultConfig(): BotConfig {
@@ -249,6 +272,7 @@ export function getDefaultConfig(): BotConfig {
       enabled: true,
       targetLufs: -16,
     },
+    musicDownload: { ...DEFAULT_MUSIC_DOWNLOAD_CONFIG },
   };
 }
 
@@ -483,6 +507,35 @@ export function loadConfig(path: string): BotConfig {
           : defaults.audioNormalization.targetLufs,
     };
 
+    // musicDownload -> strict-coerce enabled (literal true), integer maxConcurrent (1-10),
+    // and integer rateLimitKbps (0-1048576).
+    const rawMd = partial.musicDownload;
+    const partialMd =
+      rawMd !== null &&
+      typeof rawMd === "object" &&
+      !Array.isArray(rawMd)
+        ? (rawMd as Partial<MusicDownloadConfig>)
+        : {};
+    const rawMaxConcurrent = partialMd.maxConcurrent;
+    const rawRateLimitKbps = partialMd.rateLimitKbps;
+    const musicDownload: MusicDownloadConfig = {
+      enabled: partialMd.enabled === true,
+      maxConcurrent:
+        typeof rawMaxConcurrent === "number" &&
+        Number.isInteger(rawMaxConcurrent) &&
+        rawMaxConcurrent >= MUSIC_DOWNLOAD_MAX_CONCURRENT_MIN &&
+        rawMaxConcurrent <= MUSIC_DOWNLOAD_MAX_CONCURRENT_MAX
+          ? rawMaxConcurrent
+          : defaults.musicDownload.maxConcurrent,
+      rateLimitKbps:
+        typeof rawRateLimitKbps === "number" &&
+        Number.isInteger(rawRateLimitKbps) &&
+        rawRateLimitKbps >= 0 &&
+        rawRateLimitKbps <= MUSIC_DOWNLOAD_RATE_LIMIT_MAX_KBPS
+          ? rawRateLimitKbps
+          : defaults.musicDownload.rateLimitKbps,
+    };
+
     return {
       ...defaults,
       ...partial,
@@ -497,6 +550,7 @@ export function loadConfig(path: string): BotConfig {
       voiceDucking,
       defaultPlatform: defaultPlatformPref,
       audioNormalization,
+      musicDownload,
     };
   }
 }

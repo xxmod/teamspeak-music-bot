@@ -2,7 +2,17 @@ import express, { Router, type Response } from "express";
 import type { MusicProvider, Song, Album, SearchResult } from "../../music/provider.js";
 import { YouTubeProvider } from "../../music/youtube.js";
 import type { Logger } from "../../logger.js";
-import { isProviderEnabled, defaultPlatform, saveConfig, type BotConfig } from "../../data/config.js";
+import { isProviderEnabled, defaultPlatform, saveConfig, DEFAULT_MUSIC_DOWNLOAD_CONFIG, type BotConfig } from "../../data/config.js";
+import {
+  DownloadManager,
+  isDownloadablePlatform,
+  isValidDownloadQuality,
+  isAllowedHttpUrl,
+  detectAudioExtension,
+  buildDownloadFilename,
+  streamUpstreamAudio,
+  type DownloadablePlatform,
+} from "../../music/download.js";
 import type { BotDatabase } from "../../data/database.js";
 import { requirePermission } from "../middleware/requirePermission.js";
 import { requireNotGuest } from "../middleware/requireNotGuest.js";
@@ -75,6 +85,9 @@ export function createMusicRouter(
 ): Router {
   const router = Router();
   const youtubeProvider: MusicProvider = new YouTubeProvider();
+  const downloadManager = new DownloadManager(
+    () => config?.musicDownload ?? DEFAULT_MUSIC_DOWNLOAD_CONFIG,
+  );
 
   function getUserCookieForPlatform(req: express.Request, platform: string): string | undefined {
     if (!db || !req.user?.id) return undefined;
@@ -716,6 +729,269 @@ export function createMusicRouter(
     logger.info({ quality, platform }, "Audio quality changed");
     res.json({ success: true, quality });
   });
+
+  // ─── Music download (proxy streaming, netease/qq/kugou only) ──────────
+  interface ResolvedDownloadTarget {
+    platform: DownloadablePlatform;
+    songId: string;
+    quality: string;
+    url: string;
+    name: string;
+    artist: string;
+  }
+
+  async function resolveDownloadTarget(params: {
+    platform: unknown;
+    songId: unknown;
+    quality: unknown;
+    name: unknown;
+    artist: unknown;
+    res: Response;
+  }): Promise<ResolvedDownloadTarget | null> {
+    const { res } = params;
+    const songId = typeof params.songId === "string" ? params.songId.trim() : "";
+    if (!songId) {
+      res.status(400).json({ error: "id is required" });
+      return null;
+    }
+
+    const platform = typeof params.platform === "string" ? params.platform.trim() : "";
+    if (!isDownloadablePlatform(platform)) {
+      res.status(400).json({ error: "仅支持下载网易云、QQ音乐和酷狗音乐的歌曲" });
+      return null;
+    }
+
+    const provider = resolveProvider(platform, res);
+    if (!provider) return null;
+
+    let quality: string | undefined;
+    if (params.quality !== undefined && params.quality !== "") {
+      if (typeof params.quality !== "string" || !isValidDownloadQuality(params.quality)) {
+        res.status(400).json({ error: "不支持的音质档位" });
+        return null;
+      }
+      quality = params.quality;
+    }
+
+    // Always use bot-shared platform cookies (never userCookie override).
+    const urlResult = await provider.getSongUrl(songId, quality);
+    if (!urlResult?.url) {
+      res.status(404).json({
+        error: "无法获取该歌曲的下载地址（可能无版权或需在服务端登录对应平台账号）",
+      });
+      return null;
+    }
+
+    // Strictly refuse trial fragments.
+    if (urlResult.trialDuration !== undefined) {
+      res.status(403).json({
+        error: `该歌曲为 VIP / 版权受限曲目，当前仅能获取 ${urlResult.trialDuration} 秒试听片段，已禁止下载`,
+      });
+      return null;
+    }
+
+    if (!isAllowedHttpUrl(urlResult.url)) {
+      res.status(502).json({ error: "上游返回的下载地址无效" });
+      return null;
+    }
+
+    let name = typeof params.name === "string" ? params.name.trim() : "";
+    let artist = typeof params.artist === "string" ? params.artist.trim() : "";
+    if (!name || !artist) {
+      try {
+        const detail = await provider.getSongDetail(songId);
+        if (detail) {
+          const detailName = detail.name?.trim() ?? "";
+          const detailArtist = detail.artist?.trim() ?? "";
+          if (!name && detailName && !(platform === "kugou" && detailName === "未知歌曲")) {
+            name = detailName;
+          }
+          if (!artist && detailArtist && !(platform === "kugou" && detailArtist === "未知歌手")) {
+            artist = detailArtist;
+          }
+        }
+      } catch {
+        // Metadata enrichment is best-effort.
+      }
+    }
+
+    return {
+      platform,
+      songId,
+      quality: quality ?? provider.getQuality(),
+      url: urlResult.url,
+      name,
+      artist,
+    };
+  }
+
+  router.post(
+    "/download/prepare",
+    requireNotGuest,
+    requirePermission("music.download"),
+    async (req, res) => {
+      try {
+        if (!config?.musicDownload?.enabled) {
+          res.status(403).json({ error: "音乐下载功能未启用，请联系管理员在设置中开启" });
+          return;
+        }
+        if (downloadManager.isFull()) {
+          res.status(429).json({ error: "当前下载任务已达上限，请稍后再试" });
+          return;
+        }
+
+        const { platform, id, quality, name, artist } = req.body ?? {};
+        const target = await resolveDownloadTarget({
+          platform,
+          songId: id,
+          quality,
+          name,
+          artist,
+          res,
+        });
+        if (!target) return;
+
+        const ext = detectAudioExtension(target.url);
+        const filename = buildDownloadFilename(target.artist, target.name, ext);
+        const ticket = downloadManager.createTicket({
+          userId: req.user!.id,
+          platform: target.platform,
+          songId: target.songId,
+          quality: target.quality,
+          url: target.url,
+          name: target.name,
+          artist: target.artist,
+          ext,
+          filename,
+        });
+
+        res.json({
+          token: ticket.token,
+          filename: ticket.filename,
+          ext: ticket.ext,
+          quality: ticket.quality,
+          platform: ticket.platform,
+        });
+      } catch (err) {
+        logger.error({ err }, "Music download prepare failed");
+        res.status(500).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  router.get(
+    "/download/stream/:token",
+    requireNotGuest,
+    requirePermission("music.download"),
+    async (req, res) => {
+      if (!config?.musicDownload?.enabled) {
+        res.status(403).json({ error: "音乐下载功能未启用，请联系管理员在设置中开启" });
+        return;
+      }
+
+      const token = typeof req.params.token === "string" ? req.params.token : "";
+      const ticket = token ? downloadManager.consumeTicket(token, req.user!.id) : null;
+      if (!ticket) {
+        res.status(404).json({ error: "下载链接已失效，请重新点击下载" });
+        return;
+      }
+
+      const release = downloadManager.tryAcquire();
+      if (!release) {
+        res.status(429).json({ error: "当前下载任务已达上限，请稍后再试" });
+        return;
+      }
+
+      try {
+        logger.info(
+          {
+            userId: req.user?.id,
+            username: req.user?.username,
+            platform: ticket.platform,
+            songId: ticket.songId,
+            quality: ticket.quality,
+            filename: ticket.filename,
+          },
+          "Music download started",
+        );
+
+        await streamUpstreamAudio({
+          url: ticket.url,
+          platform: ticket.platform,
+          artist: ticket.artist,
+          name: ticket.name,
+          rateLimitKbps: config.musicDownload.rateLimitKbps,
+          req,
+          res,
+          logger,
+        });
+      } finally {
+        release();
+      }
+    },
+  );
+
+  router.get(
+    "/download",
+    requireNotGuest,
+    requirePermission("music.download"),
+    async (req, res) => {
+      if (!config?.musicDownload?.enabled) {
+        res.status(403).json({ error: "音乐下载功能未启用，请联系管理员在设置中开启" });
+        return;
+      }
+
+      const release = downloadManager.tryAcquire();
+      if (!release) {
+        res.status(429).json({ error: "当前下载任务已达上限，请稍后再试" });
+        return;
+      }
+
+      try {
+        const target = await resolveDownloadTarget({
+          platform: req.query.platform,
+          songId: req.query.id,
+          quality: req.query.quality,
+          name: req.query.name,
+          artist: req.query.artist,
+          res,
+        });
+        if (!target) return;
+
+        const initialExt = detectAudioExtension(target.url);
+        const filename = buildDownloadFilename(target.artist, target.name, initialExt);
+        logger.info(
+          {
+            userId: req.user?.id,
+            username: req.user?.username,
+            platform: target.platform,
+            songId: target.songId,
+            quality: target.quality,
+            filename,
+          },
+          "Music download started",
+        );
+
+        await streamUpstreamAudio({
+          url: target.url,
+          platform: target.platform,
+          artist: target.artist,
+          name: target.name,
+          rateLimitKbps: config.musicDownload.rateLimitKbps,
+          req,
+          res,
+          logger,
+        });
+      } catch (err) {
+        logger.error({ err }, "Direct music download failed");
+        if (!res.headersSent && !res.destroyed) {
+          res.status(500).json({ error: (err as Error).message });
+        }
+      } finally {
+        release();
+      }
+    },
+  );
 
   return router;
 }
