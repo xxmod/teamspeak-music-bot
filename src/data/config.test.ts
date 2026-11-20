@@ -837,4 +837,57 @@ describe("loadConfig error handling", () => {
       expect(loadConfig(path).musicDownload).toEqual(tc.expected);
     }
   });
+
+  it("defaults turnstile to disabled with empty keys", () => {
+    expect(getDefaultConfig().turnstile).toEqual({
+      enabled: false,
+      siteKey: "",
+      secretKey: "",
+    });
+  });
+
+  it("fills turnstile defaults, trims keys, and disables when a key is missing", () => {
+    const dir = makeTmpDir();
+
+    const legacy = join(dir, "ts-legacy.json");
+    writeFileSync(legacy, JSON.stringify({ webPort: 3000 }));
+    expect(loadConfig(legacy).turnstile).toEqual({
+      enabled: false,
+      siteKey: "",
+      secretKey: "",
+    });
+
+    const missingSecret = join(dir, "ts-no-secret.json");
+    writeFileSync(
+      missingSecret,
+      JSON.stringify({ turnstile: { enabled: true, siteKey: " 0xSITE ", secretKey: "   " } }),
+    );
+    expect(loadConfig(missingSecret).turnstile).toEqual({
+      enabled: false,
+      siteKey: "0xSITE",
+      secretKey: "",
+    });
+
+    const valid = join(dir, "ts-valid.json");
+    writeFileSync(
+      valid,
+      JSON.stringify({ turnstile: { enabled: true, siteKey: " 0xSITE ", secretKey: " 0xSECRET " } }),
+    );
+    expect(loadConfig(valid).turnstile).toEqual({
+      enabled: true,
+      siteKey: "0xSITE",
+      secretKey: "0xSECRET",
+    });
+
+    const malformed = join(dir, "ts-malformed.json");
+    writeFileSync(
+      malformed,
+      JSON.stringify({ turnstile: { enabled: "yes", siteKey: 123, secretKey: null } }),
+    );
+    expect(loadConfig(malformed).turnstile).toEqual({
+      enabled: false,
+      siteKey: "",
+      secretKey: "",
+    });
+  });
 });

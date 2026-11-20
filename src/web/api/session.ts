@@ -8,8 +8,14 @@ import type { AuditStore } from "../../data/audit.js";
 import { resolvePermissionContext, type PermissionStore } from "../../data/permissions.js";
 import { SESSION_TTL_MS, GUEST_SESSION_TTL_MS } from "../../data/sessions.js";
 import { GUEST_USER_ID, GUEST_USERNAME } from "../../data/users.js";
-import type { GuestModeConfig } from "../../data/config.js";
+import type { GuestModeConfig, TurnstileConfig } from "../../data/config.js";
 import { SESSION_COOKIE_NAME, validateSessionFromHeaders, extractSessionToken } from "../auth/validateSession.js";
+import {
+  TURNSTILE_LOGIN_ACTION,
+  collectExpectedHostnames,
+  isTurnstileActive,
+  verifyTurnstileToken,
+} from "../auth/turnstile.js";
 
 const FAILED_LOGIN_DELAY_MS = 250;
 
@@ -56,7 +62,10 @@ export function createSessionRouter(
   logger: Logger,
   permissions: PermissionStore,
   getGuestConfig: () => GuestModeConfig,
-  apiKeys?: ApiKeyStore
+  apiKeys?: ApiKeyStore,
+  getTurnstileConfig?: () => TurnstileConfig,
+  getPublicUrl?: () => string,
+  verifyTurnstile: typeof verifyTurnstileToken = verifyTurnstileToken,
 ): Router {
   const router = Router();
 
@@ -80,8 +89,35 @@ export function createSessionRouter(
     next();
   };
 
+  async function enforceTurnstileIfEnabled(req: Request, res: Response): Promise<boolean> {
+    const tsCfg = getTurnstileConfig?.();
+    if (!isTurnstileActive(tsCfg)) return true;
+
+    const token = req.body?.["cf-turnstile-response"];
+    const check = await verifyTurnstile({
+      secretKey: tsCfg!.secretKey.trim(),
+      token,
+      remoteIp: req.ip,
+      expectedAction: TURNSTILE_LOGIN_ACTION,
+      expectedHostnames: collectExpectedHostnames(req, getPublicUrl?.()),
+    });
+    if (!check.ok) {
+      logger.warn({ reason: check.reason, path: req.path }, "Turnstile verification rejected");
+      res.status(403).json({ error: "人机验证失败，请重新完成验证" });
+      return false;
+    }
+    return true;
+  }
+
   router.get("/needs-setup", (_req, res) => {
-    res.json({ needsSetup: users.countUsers() === 0, guestAllowed: getGuestConfig().enabled });
+    const tsCfg = getTurnstileConfig?.();
+    const turnstileEnabled = isTurnstileActive(tsCfg);
+    res.json({
+      needsSetup: users.countUsers() === 0,
+      guestAllowed: getGuestConfig().enabled,
+      turnstileEnabled,
+      turnstileSiteKey: turnstileEnabled ? tsCfg!.siteKey.trim() : "",
+    });
   });
 
   router.post("/setup", async (req, res) => {
@@ -125,6 +161,9 @@ export function createSessionRouter(
       res.status(400).json({ error: "invalid request" });
       return;
     }
+    if (!(await enforceTurnstileIfEnabled(req, res))) {
+      return;
+    }
     const user = users.findByUsername(username);
     const ok = user ? await users.verifyPassword(password, user.passwordHash) : false;
     if (!user || !ok) {
@@ -137,10 +176,13 @@ export function createSessionRouter(
     res.json({ id: user.id, username: user.username, role: user.role });
   });
 
-  router.post("/guest", (_req, res) => {
+  router.post("/guest", async (req, res) => {
     const cfg = getGuestConfig();
     if (!cfg.enabled) {
       res.status(403).json({ error: "guest mode disabled" });
+      return;
+    }
+    if (!(await enforceTurnstileIfEnabled(req, res))) {
       return;
     }
     let token: string;

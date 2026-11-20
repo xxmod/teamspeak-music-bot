@@ -53,9 +53,21 @@ async function submit() {
 </script>
 
 <style scoped lang="scss">
-.auth-page { min-height: 100vh; display: flex; align-items: center; justify-content: center; background: var(--bg-primary); }
+.auth-page {
+  min-height: 100vh;
+  min-height: 100dvh;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  padding: calc(var(--navbar-height) + 24px) 16px 24px;
+  background: var(--bg-primary);
+
+  @media (max-width: 768px) {
+    padding-bottom: calc(var(--mobile-tabbar-height, 60px) + env(safe-area-inset-bottom, 0px) + 24px);
+  }
+}
 .auth-card {
-  width: 360px; padding: 32px; background: var(--bg-secondary);
+  width: 360px; max-width: calc(100vw - 32px); padding: 32px; background: var(--bg-secondary);
   border-radius: var(--radius-md); display: flex; flex-direction: column; gap: 12px;
   box-shadow: var(--shadow-dropdown);
 }

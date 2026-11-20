@@ -1145,6 +1145,59 @@
       </div>
     </section>
 
+    <!-- Cloudflare Turnstile (admin only) -->
+    <section v-if="session.isAdmin.value" class="settings-section">
+      <h2 class="section-title">Cloudflare Turnstile 人机验证</h2>
+      <p class="profile-section-hint">开启后，账密登录与游客进入均需先通过 Cloudflare Turnstile 验证。开启前请先配置站点密钥（Site Key）与密钥（Secret Key）。</p>
+
+      <label class="profile-toggle behavior-toggle">
+        <div class="profile-toggle-text">
+          <div class="profile-toggle-label">启用 Turnstile 登录验证</div>
+          <div class="profile-toggle-hint">默认关闭。开启后将在登录页自动加载验证组件并在服务端调用 siteverify 校验。</div>
+        </div>
+        <input v-model="turnstileForm.enabled" type="checkbox" class="profile-toggle-switch" />
+      </label>
+
+      <div class="form-group">
+        <label>站点密钥 (Site Key)</label>
+        <input
+          v-model="turnstileForm.siteKey"
+          class="input"
+          autocomplete="off"
+          placeholder="0x4AAAAAAA..."
+        />
+      </div>
+
+      <div class="form-group">
+        <label>
+          密钥 (Secret Key)
+          <span class="spotify-secret-hint" :class="{ set: turnstileHasSecret }">
+            {{ turnstileHasSecret ? '已设置' : '未设置' }}
+          </span>
+        </label>
+        <input
+          v-model="turnstileForm.secretKey"
+          class="input"
+          type="password"
+          autocomplete="off"
+          :placeholder="turnstileHasSecret ? '留空表示保持已保存的密钥不变' : '请输入 Turnstile Secret Key'"
+        />
+      </div>
+
+      <div class="spotify-actions">
+        <button class="btn-secondary" :disabled="turnstileTesting || turnstileSaving" @click="testTurnstile">
+          {{ turnstileTesting ? '测试中…' : '测试密钥' }}
+        </button>
+        <button class="btn-primary" :disabled="turnstileSaving || turnstileTesting" @click="saveTurnstile">
+          {{ turnstileSaving ? '保存中…' : '保存' }}
+        </button>
+      </div>
+
+      <p v-if="turnstileMessage" class="spotify-message" :class="`tone-${turnstileMessageTone}`">
+        {{ turnstileMessage }}
+      </p>
+    </section>
+
     <!-- Command Permissions (admin only) -->
     <section v-if="session.isAdmin.value" class="settings-section">
       <h2 class="section-title">命令权限</h2>
@@ -2094,6 +2147,7 @@ async function loadIdleTimeout() {
     store.savedQueuesEnabled = savedQueuesEnabled.value;
     store.musicDownloadEnabled = musicDownloadEnabled.value;
     applyGuestModeFromServer(res.data.guestMode);
+    applyTurnstileConfig(res.data.turnstile);
     applyAdminGroupsFromServer(res.data.adminGroups);
     applySpotifyConfig(res.data.spotify);
     applyJellyfinConfig(res.data.jellyfin);
@@ -2369,6 +2423,80 @@ async function saveGuestMode() {
     applyGuestModeFromServer(res.data?.guestMode);
   } catch { /* ignore */ } finally {
     guestSaving.value = false;
+  }
+}
+
+// --- Cloudflare Turnstile (admin only) ---
+const turnstileForm = reactive({
+  enabled: false,
+  siteKey: '',
+  secretKey: '',
+});
+const turnstileHasSecret = ref(false);
+const turnstileSaving = ref(false);
+const turnstileTesting = ref(false);
+const turnstileMessage = ref('');
+const turnstileMessageTone = ref<'ok' | 'warn'>('ok');
+
+function applyTurnstileConfig(ts: any) {
+  if (!ts || typeof ts !== 'object') return;
+  turnstileForm.enabled = Boolean(ts.enabled);
+  turnstileForm.siteKey = typeof ts.siteKey === 'string' ? ts.siteKey : '';
+  turnstileForm.secretKey = '';
+  turnstileHasSecret.value = Boolean(ts.hasSecretKey);
+}
+
+async function testTurnstile() {
+  if (turnstileTesting.value) return;
+  turnstileTesting.value = true;
+  turnstileMessage.value = '';
+  try {
+    const res = await axios.post('/api/bot/turnstile/test', {
+      secretKey: turnstileForm.secretKey.trim(),
+    });
+    if (res.data?.ok) {
+      turnstileMessageTone.value = 'ok';
+      turnstileMessage.value = res.data.message || '密钥有效';
+    } else {
+      turnstileMessageTone.value = 'warn';
+      turnstileMessage.value = res.data?.error || '密钥验证失败';
+    }
+  } catch (err: any) {
+    turnstileMessageTone.value = 'warn';
+    turnstileMessage.value = err?.response?.data?.error || '测试失败，请稍后重试';
+  } finally {
+    turnstileTesting.value = false;
+  }
+}
+
+async function saveTurnstile() {
+  if (turnstileSaving.value) return;
+  turnstileMessage.value = '';
+  const siteKey = turnstileForm.siteKey.trim();
+  const secretKey = turnstileForm.secretKey.trim();
+  if (turnstileForm.enabled && (!siteKey || (!secretKey && !turnstileHasSecret.value))) {
+    turnstileMessageTone.value = 'warn';
+    turnstileMessage.value = '启用 Turnstile 前请同时填写站点密钥 (Site Key) 和密钥 (Secret Key)';
+    return;
+  }
+  turnstileSaving.value = true;
+  try {
+    const res = await axios.post('/api/bot/settings', {
+      turnstile: {
+        enabled: turnstileForm.enabled,
+        siteKey,
+        ...(secretKey ? { secretKey } : {}),
+      },
+    });
+    applyTurnstileConfig(res.data?.turnstile);
+    turnstileMessageTone.value = 'ok';
+    turnstileMessage.value = '已保存';
+    void session.refreshNeedsSetup();
+  } catch (err: any) {
+    turnstileMessageTone.value = 'warn';
+    turnstileMessage.value = err?.response?.data?.error || '保存失败，请稍后重试';
+  } finally {
+    turnstileSaving.value = false;
   }
 }
 

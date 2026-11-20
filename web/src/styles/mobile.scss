@@ -50,9 +50,12 @@
 
   /* 页面主体 */
   .main-content {
-    padding: calc(var(--navbar-height) + 14px) 14px calc(var(--mobile-tabbar-height) + var(--mobile-mini-player-height) + env(safe-area-inset-bottom) + 18px) !important;
     max-width: 100vw !important;
     overflow-x: hidden !important;
+  }
+
+  .main-content:not(.main-content--auth) {
+    padding: calc(var(--navbar-height) + 14px) 14px calc(var(--mobile-tabbar-height) + var(--mobile-mini-player-height) + env(safe-area-inset-bottom) + 18px) !important;
   }
 
   /* 顶部导航 */
@@ -801,9 +804,12 @@
   }
 
   .main-content {
-    padding: calc(var(--navbar-height) + 18px) 28px calc(var(--player-height) + 26px) !important;
     max-width: 100vw !important;
     overflow-x: hidden !important;
+  }
+
+  .main-content:not(.main-content--auth) {
+    padding: calc(var(--navbar-height) + 18px) 28px calc(var(--player-height) + 26px) !important;
   }
 
   .navbar {

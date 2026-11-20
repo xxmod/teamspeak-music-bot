@@ -12,6 +12,8 @@ interface User {
 const currentUser = ref<User | null>(null);
 const needsSetup = ref<boolean | null>(null); // null = unknown / not fetched yet
 const guestAllowed = ref(false);
+const turnstileEnabled = ref(false);
+const turnstileSiteKey = ref("");
 const ready = ref(false);
 
 let pollTimer: ReturnType<typeof setInterval> | null = null;
@@ -40,6 +42,9 @@ async function refreshNeedsSetup(): Promise<void> {
     const body = await res.json();
     needsSetup.value = Boolean(body.needsSetup);
     guestAllowed.value = Boolean(body.guestAllowed);
+    turnstileEnabled.value = Boolean(body.turnstileEnabled);
+    turnstileSiteKey.value =
+      typeof body.turnstileSiteKey === "string" ? body.turnstileSiteKey : "";
   }
 }
 
@@ -63,12 +68,16 @@ async function refresh(): Promise<void> {
   ensurePollStarted();
 }
 
-async function login(username: string, password: string): Promise<void> {
+async function login(username: string, password: string, turnstileToken?: string): Promise<void> {
+  const payload: Record<string, string> = { username, password };
+  if (turnstileToken) {
+    payload["cf-turnstile-response"] = turnstileToken;
+  }
   const res = await fetch("/api/session/login", {
     method: "POST",
     credentials: "same-origin",
     headers: { "Content-Type": "application/json" },
-    body: JSON.stringify({ username, password }),
+    body: JSON.stringify(payload),
   });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
@@ -79,8 +88,17 @@ async function login(username: string, password: string): Promise<void> {
   await refreshMe();
 }
 
-async function continueAsGuest(): Promise<void> {
-  const res = await fetch("/api/session/guest", { method: "POST", credentials: "same-origin" });
+async function continueAsGuest(turnstileToken?: string): Promise<void> {
+  const payload: Record<string, string> = {};
+  if (turnstileToken) {
+    payload["cf-turnstile-response"] = turnstileToken;
+  }
+  const res = await fetch("/api/session/guest", {
+    method: "POST",
+    credentials: "same-origin",
+    headers: { "Content-Type": "application/json" },
+    body: JSON.stringify(payload),
+  });
   if (!res.ok) {
     const body = await res.json().catch(() => ({}));
     throw new Error(body.error ?? `guest entry failed (${res.status})`);
@@ -134,11 +152,14 @@ export function useSession() {
     currentUser: readonly(currentUser),
     needsSetup: readonly(needsSetup),
     guestAllowed: readonly(guestAllowed),
+    turnstileEnabled: readonly(turnstileEnabled),
+    turnstileSiteKey: readonly(turnstileSiteKey),
     isAuthenticated: computed(() => currentUser.value !== null),
     isAdmin: computed(() => currentUser.value?.role === 'admin'),
     isGuest: computed(() => currentUser.value?.role === 'guest'),
     ready: readonly(ready),
     refresh,
+    refreshNeedsSetup,
     login,
     logout,
     setup,

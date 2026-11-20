@@ -1,7 +1,7 @@
 <template>
   <div class="app" :data-theme="theme">
     <Navbar />
-    <main class="main-content">
+    <main class="main-content" :class="{ 'main-content--auth': isAuthRoute }">
       <RouterView />
     </main>
     <Player />
@@ -116,6 +116,7 @@ const canSkip = computed(() => can('player.control') || guestCan('skip'));
 const canModeCtl = computed(() => can('player.control') || guestCan('playMode'));
 const theme = computed(() => playerStore.theme);
 const route = useRoute();
+const isAuthRoute = computed(() => Boolean(route.meta.public));
 const router = useRouter();
 const { connect } = useWebSocket();
 const currentSong = computed(() => playerStore.currentSong);
@@ -396,6 +397,10 @@ onUnmounted(() => {
 
   @media (max-width: 768px) {
     padding: 72px 16px 200px;
+  }
+
+  &.main-content--auth {
+    padding: 0;
   }
 }
 

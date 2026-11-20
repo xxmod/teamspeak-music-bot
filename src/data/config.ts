@@ -85,6 +85,21 @@ export const DEFAULT_MUSIC_DOWNLOAD_CONFIG: MusicDownloadConfig = {
   rateLimitKbps: 0,
 };
 
+export interface TurnstileConfig {
+  /** Admin-controlled toggle requiring Cloudflare Turnstile on login & guest entry (default false). */
+  enabled: boolean;
+  /** Public Turnstile site key rendered on /login. */
+  siteKey: string;
+  /** Write-only Turnstile secret key used for server-side siteverify (never logged or echoed). */
+  secretKey: string;
+}
+
+export const DEFAULT_TURNSTILE_CONFIG: TurnstileConfig = {
+  enabled: false,
+  siteKey: "",
+  secretKey: "",
+};
+
 /**
  * Providers gated by `enabledProviders`. Not listed here:
  *  - "local"   → governed by the existing `localAudioEnabled` flag
@@ -199,6 +214,10 @@ export interface BotConfig {
    * Browser proxy music download settings (admin-controlled, default disabled).
    */
   musicDownload: MusicDownloadConfig;
+  /**
+   * Cloudflare Turnstile CAPTCHA verification settings for WebUI login/guest entry.
+   */
+  turnstile: TurnstileConfig;
 }
 
 export function getDefaultConfig(): BotConfig {
@@ -273,6 +292,7 @@ export function getDefaultConfig(): BotConfig {
       targetLufs: -16,
     },
     musicDownload: { ...DEFAULT_MUSIC_DOWNLOAD_CONFIG },
+    turnstile: { ...DEFAULT_TURNSTILE_CONFIG },
   };
 }
 
@@ -536,6 +556,24 @@ export function loadConfig(path: string): BotConfig {
           : defaults.musicDownload.rateLimitKbps,
     };
 
+    // turnstile -> strict-coerce enabled (literal true) and downgrade back to false
+    // if either siteKey or secretKey is missing so a hand-edited config can never
+    // lock out admin login.
+    const rawTs = partial.turnstile;
+    const partialTs =
+      rawTs !== null &&
+      typeof rawTs === "object" &&
+      !Array.isArray(rawTs)
+        ? (rawTs as Partial<TurnstileConfig>)
+        : {};
+    const tsSiteKey = typeof partialTs.siteKey === "string" ? partialTs.siteKey.trim() : "";
+    const tsSecretKey = typeof partialTs.secretKey === "string" ? partialTs.secretKey.trim() : "";
+    const turnstile: TurnstileConfig = {
+      enabled: partialTs.enabled === true && tsSiteKey.length > 0 && tsSecretKey.length > 0,
+      siteKey: tsSiteKey,
+      secretKey: tsSecretKey,
+    };
+
     return {
       ...defaults,
       ...partial,
@@ -551,6 +589,7 @@ export function loadConfig(path: string): BotConfig {
       defaultPlatform: defaultPlatformPref,
       audioNormalization,
       musicDownload,
+      turnstile,
     };
   }
 }

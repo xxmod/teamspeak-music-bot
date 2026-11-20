@@ -4,6 +4,9 @@ import { usePlayerStore } from '../stores/player.js';
 
 const router = createRouter({
   history: createWebHistory(),
+  scrollBehavior(_to, _from, savedPosition) {
+    return savedPosition ?? { top: 0 };
+  },
   routes: [
     { path: '/', name: 'home', component: () => import('../views/Home.vue') },
     { path: '/search', name: 'search', component: () => import('../views/Search.vue') },

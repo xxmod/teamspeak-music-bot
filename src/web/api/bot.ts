@@ -7,11 +7,13 @@ import type {
   JellyfinConfig,
   GateableProvider,
   MusicDownloadConfig,
+  TurnstileConfig,
 } from "../../data/config.js";
 import {
   saveConfig,
   GATEABLE_PROVIDERS,
   DEFAULT_MUSIC_DOWNLOAD_CONFIG,
+  DEFAULT_TURNSTILE_CONFIG,
   MUSIC_DOWNLOAD_MAX_CONCURRENT_MIN,
   MUSIC_DOWNLOAD_MAX_CONCURRENT_MAX,
   MUSIC_DOWNLOAD_RATE_LIMIT_MAX_KBPS,
@@ -20,7 +22,9 @@ import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
 import type { AvatarStore } from "../../data/avatars.js";
 import { requirePermission, requireBotAccess } from "../middleware/requirePermission.js";
+import { requireAdmin } from "../middleware/requireAdmin.js";
 import { requireNotGuest } from "../middleware/requireNotGuest.js";
+import { probeTurnstileSecret } from "../auth/turnstile.js";
 import { GUEST_PERMISSION_FLAGS } from "../../data/permissions.js";
 
 export function createBotRouter(
@@ -81,6 +85,13 @@ export function createBotRouter(
         : DEFAULT_MUSIC_DOWNLOAD_CONFIG.rateLimitKbps,
   });
 
+  // Masked turnstile view: secretKey is write-only and NEVER serialized.
+  const maskedTurnstile = () => ({
+    enabled: config.turnstile?.enabled === true,
+    siteKey: config.turnstile?.siteKey ?? "",
+    hasSecretKey: (config.turnstile?.secretKey ?? "").length > 0,
+  });
+
   router.get("/", (req, res) => {
     const all = botManager.getAllBots().map((b) => b.getStatus());
     const u = req.user!;
@@ -109,6 +120,7 @@ export function createBotRouter(
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
       musicDownload: getMusicDownload(),
+      turnstile: maskedTurnstile(),
     });
   });
 
@@ -118,6 +130,35 @@ export function createBotRouter(
     if (req.body?.musicDownload !== undefined && req.user?.role !== "admin") {
       res.status(403).json({ error: "forbidden" });
       return;
+    }
+    if (req.body?.turnstile !== undefined && req.user?.role !== "admin") {
+      res.status(403).json({ error: "forbidden" });
+      return;
+    }
+
+    // Validate Turnstile candidate BEFORE mutating any config fields so a
+    // rejected request stays atomic.
+    let nextTurnstile: TurnstileConfig | null = null;
+    const rawTs = req.body?.turnstile;
+    if (rawTs !== undefined && rawTs !== null && typeof rawTs === "object" && !Array.isArray(rawTs)) {
+      const cur = config.turnstile ?? DEFAULT_TURNSTILE_CONFIG;
+      const nextEnabled = typeof rawTs.enabled === "boolean" ? rawTs.enabled : cur.enabled;
+      const nextSiteKey = typeof rawTs.siteKey === "string" ? rawTs.siteKey.trim() : cur.siteKey;
+      const nextSecretKey =
+        typeof rawTs.secretKey === "string" && rawTs.secretKey.trim().length > 0
+          ? rawTs.secretKey.trim()
+          : cur.secretKey;
+      if (nextEnabled && (!nextSiteKey || !nextSecretKey)) {
+        res.status(400).json({
+          error: "启用 Turnstile 前请同时配置站点密钥 (Site Key) 和密钥 (Secret Key)",
+        });
+        return;
+      }
+      nextTurnstile = {
+        enabled: nextEnabled,
+        siteKey: nextSiteKey,
+        secretKey: nextSecretKey,
+      };
     }
 
     const {
@@ -327,6 +368,10 @@ export function createBotRouter(
       }
     }
 
+    if (nextTurnstile) {
+      config.turnstile = nextTurnstile;
+    }
+
     saveConfig(configPath, config);
 
     // Hot-apply the (possibly re-pointed) Jellyfin connection to the live
@@ -378,7 +423,21 @@ export function createBotRouter(
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
       musicDownload: getMusicDownload(),
+      turnstile: maskedTurnstile(),
     });
+  });
+
+  router.post("/turnstile/test", requireAdmin, async (req, res) => {
+    const candidate =
+      typeof req.body?.secretKey === "string" && req.body.secretKey.trim().length > 0
+        ? req.body.secretKey.trim()
+        : (config.turnstile?.secretKey ?? "").trim();
+    if (!candidate) {
+      res.status(400).json({ ok: false, error: "请先填写密钥 (Secret Key)" });
+      return;
+    }
+    const result = await probeTurnstileSecret({ secretKey: candidate });
+    res.json(result);
   });
 
   router.get("/:id", requireBotAccess("id"), (req, res) => {

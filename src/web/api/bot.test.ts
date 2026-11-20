@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import express from "express";
 import cookieParser from "cookie-parser";
 import request from "supertest";
@@ -910,5 +910,123 @@ describe("bot router /settings musicDownload block + admin-only enforcement", ()
     expect(config.musicDownload.enabled).toBe(false);
     expect(config.musicDownload.maxConcurrent).toBe(2);
     expect(config.idleTimeoutMinutes).toBe(0);
+  });
+});
+
+describe("bot router /settings turnstile block + /turnstile/test", () => {
+  let tmpDir: string;
+  let configPath: string;
+  let config: BotConfig;
+  let botDb: BotDatabase;
+
+  beforeEach(() => {
+    botDb = createDatabase(":memory:");
+    tmpDir = mkdtempSync(join(tmpdir(), "botsettings-ts-"));
+    configPath = join(tmpDir, "config.json");
+    config = getDefaultConfig();
+  });
+
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    botDb.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function mountBot(user: { role: "admin" | "member" | "guest"; capabilities?: Set<string> }): express.Express {
+    const fakeManager = { getAllBots: () => [] } as unknown as BotManager;
+    const avatarStore = createAvatarStore(tmpDir);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as { user?: unknown }).user = user;
+      next();
+    });
+    app.use(
+      "/api/bot",
+      createBotRouter(fakeManager, config, configPath, pino({ level: "silent" }), botDb, avatarStore),
+    );
+    return app;
+  }
+
+  it("GET /settings returns masked turnstile block without exposing secretKey", async () => {
+    config.turnstile = { enabled: true, siteKey: "0xSITE", secretKey: "0xSUPER_SECRET" };
+    const res = await request(mountBot({ role: "admin" })).get("/api/bot/settings");
+    expect(res.status).toBe(200);
+    expect(res.body.turnstile).toEqual({
+      enabled: true,
+      siteKey: "0xSITE",
+      hasSecretKey: true,
+    });
+    expect(JSON.stringify(res.body)).not.toContain("0xSUPER_SECRET");
+  });
+
+  it("admin can save turnstile config, keep stored secretKey on blank, and cannot enable with missing keys", async () => {
+    const app = mountBot({ role: "admin" });
+
+    // Enabling without keys is rejected with 400 before mutating config.
+    const badRes = await request(app).post("/api/bot/settings").send({
+      turnstile: { enabled: true, siteKey: "0xSITE", secretKey: "" },
+    });
+    expect(badRes.status).toBe(400);
+    expect(config.turnstile.enabled).toBe(false);
+
+    // Valid save persists both keys and returns masked view.
+    const saveRes = await request(app).post("/api/bot/settings").send({
+      turnstile: { enabled: true, siteKey: " 0xSITE ", secretKey: " 0xSECRET_1 " },
+    });
+    expect(saveRes.status).toBe(200);
+    expect(saveRes.body.turnstile).toEqual({
+      enabled: true,
+      siteKey: "0xSITE",
+      hasSecretKey: true,
+    });
+    expect(config.turnstile.secretKey).toBe("0xSECRET_1");
+
+    // Blank secretKey on subsequent update preserves existing secretKey.
+    const keepRes = await request(app).post("/api/bot/settings").send({
+      turnstile: { enabled: false, siteKey: "0xSITE_2", secretKey: "" },
+    });
+    expect(keepRes.status).toBe(200);
+    expect(keepRes.body.turnstile).toEqual({
+      enabled: false,
+      siteKey: "0xSITE_2",
+      hasSecretKey: true,
+    });
+    expect(config.turnstile.secretKey).toBe("0xSECRET_1");
+  });
+
+  it("rejects non-admin member with bot.manage from changing turnstile or testing secret", async () => {
+    const memberApp = mountBot({ role: "member", capabilities: new Set(["bot.manage"]) });
+    const postRes = await request(memberApp).post("/api/bot/settings").send({
+      turnstile: { enabled: true, siteKey: "0xSITE", secretKey: "0xSEC" },
+    });
+    expect(postRes.status).toBe(403);
+    expect(config.turnstile.enabled).toBe(false);
+
+    const testRes = await request(memberApp).post("/api/bot/turnstile/test").send({ secretKey: "0xSEC" });
+    expect(testRes.status).toBe(403);
+  });
+
+  it("POST /turnstile/test probes with provided or stored secretKey without echoing it", async () => {
+    const app = mountBot({ role: "admin" });
+
+    const emptyRes = await request(app).post("/api/bot/turnstile/test").send({});
+    expect(emptyRes.status).toBe(400);
+    expect(emptyRes.body.ok).toBe(false);
+
+    const fetchMock = vi.fn().mockResolvedValue(
+      new Response(JSON.stringify({ success: false, "error-codes": ["invalid-input-response"] }), {
+        status: 200,
+      }),
+    );
+    vi.stubGlobal("fetch", fetchMock);
+
+    config.turnstile.secretKey = "0xSTORED_SEC";
+    const okRes = await request(app).post("/api/bot/turnstile/test").send({});
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.ok).toBe(true);
+    expect(JSON.stringify(okRes.body)).not.toContain("0xSTORED_SEC");
+    const sentBody = fetchMock.mock.calls[0][1].body as URLSearchParams;
+    expect(sentBody.get("secret")).toBe("0xSTORED_SEC");
   });
 });

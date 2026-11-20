@@ -169,10 +169,15 @@ interface BotStatus {
   "guestMode": { "enabled": false, "bots": "all", "permissions": { "…": true } },
   "spotify":     { "enabled": false, "clientId": "…", "clientSecret": "…", "backend": "auto", "bitrate": 160, "deviceName": "…" },
   "jellyfin":    { "serverUrl": "…", "authMode": "userpass", "username": "…", "password": "…" },
-  "musicDownload": { "enabled": false, "maxConcurrent": 2, "rateLimitKbps": 0 } // 仅管理员可修改
+  "musicDownload": { "enabled": false, "maxConcurrent": 2, "rateLimitKbps": 0 }, // 仅管理员可修改
+  "turnstile":     { "enabled": false, "siteKey": "…", "secretKey": "…" }     // 仅管理员可修改;secretKey 只写不回传,GET 返回 hasSecretKey
 }
-// 返回:与 GET /settings 相同结构(spotify.clientSecret / jellyfin.password 永不回传,仅 hasClientSecret / hasPassword 布尔)
+// 返回:与 GET /settings 相同结构(spotify.clientSecret / jellyfin.password / turnstile.secretKey 永不回传,仅 hasClientSecret / hasPassword / hasSecretKey 布尔)
 ```
+
+### POST /api/bot/turnstile/test(管理员)
+
+使用提交的 `{ "secretKey"?: "…" }`(留空时回退已保存密钥)向 Cloudflare `siteverify` 发起哑 token 探活校验,返回 `{ ok: true, message }` 或 `{ ok: false, error }`。
 
 ### PUT /api/bot/:id/avatar
 
@@ -385,3 +390,6 @@ action 取值:`admin.first_created`、`user.created`、`user.deleted`、`user.pa
 ## 会话 /api/session(仅浏览器,API Key 不可用)
 
 会话登录本身无法用 API Key 完成:`GET /needs-setup`、`POST /setup`、`POST /login`、`POST /guest`、`POST /logout`、`GET /me`、`POST /change-password` 均基于 cookie。`/login` 有每 IP 每分钟 5 次、`/setup` 3 次的限流。
+
+- `GET /needs-setup` 返回 `{ needsSetup, guestAllowed, turnstileEnabled, turnstileSiteKey }`。
+- 管理员启用 Turnstile 后,`POST /login` 与 `POST /guest` 需在 JSON 请求体携带 `"cf-turnstile-response"` token,由服务端调用 Cloudflare `siteverify` 校验 `success === true`、`action === "login"` 及匹配的主机名,校验失败返回 `403`。

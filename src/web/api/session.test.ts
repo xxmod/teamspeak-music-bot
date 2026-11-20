@@ -1,4 +1,4 @@
-import { describe, it, expect, beforeEach, afterEach } from "vitest";
+import { describe, it, expect, beforeEach, afterEach, vi } from "vitest";
 import express from "express";
 import cookieParser from "cookie-parser";
 import request from "supertest";
@@ -9,7 +9,7 @@ import { createSessionStore, type SessionStore } from "../../data/sessions.js";
 import { createApiKeyStore, type ApiKeyStore } from "../../data/api-keys.js";
 import { createAuditStore } from "../../data/audit.js";
 import { createPermissionStore } from "../../data/permissions.js";
-import { getDefaultConfig, type GuestModeConfig } from "../../data/config.js";
+import { getDefaultConfig, type GuestModeConfig, type TurnstileConfig } from "../../data/config.js";
 import type { GuestPermissions, BotAccess } from "../../data/permissions.js";
 import { createSessionRouter } from "./session.js";
 import { SESSION_COOKIE_NAME } from "../auth/validateSession.js";
@@ -61,7 +61,12 @@ describe("session router", () => {
   it("GET /needs-setup returns true on an empty db", async () => {
     const res = await request(app).get("/api/session/needs-setup");
     expect(res.status).toBe(200);
-    expect(res.body).toEqual({ needsSetup: true, guestAllowed: false });
+    expect(res.body).toEqual({
+      needsSetup: true,
+      guestAllowed: false,
+      turnstileEnabled: false,
+      turnstileSiteKey: "",
+    });
   });
 
   it("POST /setup creates the first admin, logs them in, and returns false from /needs-setup afterwards", async () => {
@@ -73,7 +78,12 @@ describe("session router", () => {
     extractCookie(setupRes);
 
     const needs = await request(app).get("/api/session/needs-setup");
-    expect(needs.body).toEqual({ needsSetup: false, guestAllowed: false });
+    expect(needs.body).toEqual({
+      needsSetup: false,
+      guestAllowed: false,
+      turnstileEnabled: false,
+      turnstileSiteKey: "",
+    });
   });
 
   it("POST /setup returns 409 once a user already exists", async () => {
@@ -339,5 +349,127 @@ describe("session router — guest mode", () => {
     // Admin disables guest mode → the in-flight guest session is now invalid.
     guestCfg.enabled = false;
     expect((await request(app).get("/api/session/me").set("Cookie", cookie)).status).toBe(401);
+  });
+});
+
+describe("session router — Cloudflare Turnstile", () => {
+  let botDb: BotDatabase;
+
+  afterEach(() => botDb.close());
+
+  async function mountTurnstileApp(options: {
+    turnstile: TurnstileConfig;
+    guestEnabled?: boolean;
+    verifyResult?: { ok: true } | { ok: false; reason: string };
+  }) {
+    botDb = createDatabase(":memory:");
+    const users = createUserStore(botDb.db);
+    const sessions = createSessionStore(botDb.db);
+    const audit = createAuditStore(botDb.db);
+    const permissions = createPermissionStore(botDb.db);
+    await users.createUser("alice", "pw-alice-pw", "admin");
+
+    const guestCfg: GuestModeConfig = {
+      enabled: options.guestEnabled ?? true,
+      bots: getDefaultConfig().guestMode.bots,
+      permissions: getDefaultConfig().guestMode.permissions,
+    };
+
+    const verifyMock = vi.fn().mockResolvedValue(options.verifyResult ?? { ok: true });
+    const app = express();
+    app.use(express.json());
+    app.use(cookieParser());
+    app.use(
+      "/api/session",
+      createSessionRouter(
+        users,
+        sessions,
+        audit,
+        pino({ level: "silent" }),
+        permissions,
+        () => guestCfg,
+        undefined,
+        () => options.turnstile,
+        () => "https://bot.example.com",
+        verifyMock,
+      ),
+    );
+    return { app, verifyMock };
+  }
+
+  it("exposes turnstileEnabled and siteKey (never secretKey) on /needs-setup when active", async () => {
+    const { app } = await mountTurnstileApp({
+      turnstile: { enabled: true, siteKey: "0xPUBLIC_SITE", secretKey: "0xSECRET_VALUE" },
+    });
+    const res = await request(app).get("/api/session/needs-setup");
+    expect(res.status).toBe(200);
+    expect(res.body.turnstileEnabled).toBe(true);
+    expect(res.body.turnstileSiteKey).toBe("0xPUBLIC_SITE");
+    expect(JSON.stringify(res.body)).not.toContain("0xSECRET_VALUE");
+  });
+
+  it("enforces Turnstile on both POST /login and POST /guest when enabled", async () => {
+    const { app, verifyMock } = await mountTurnstileApp({
+      turnstile: { enabled: true, siteKey: "0xSITE", secretKey: "0xSECRET" },
+      verifyResult: { ok: false, reason: "verification_failed" },
+    });
+
+    const badLogin = await request(app)
+      .post("/api/session/login")
+      .send({ username: "alice", password: "pw-alice-pw" });
+    expect(badLogin.status).toBe(403);
+    expect(badLogin.body.error).toContain("人机验证");
+
+    const badGuest = await request(app).post("/api/session/guest").send({});
+    expect(badGuest.status).toBe(403);
+    expect(verifyMock).toHaveBeenCalledTimes(2);
+  });
+
+  it("allows POST /login and POST /guest when Turnstile verification succeeds", async () => {
+    const { app, verifyMock } = await mountTurnstileApp({
+      turnstile: { enabled: true, siteKey: "0xSITE", secretKey: "0xSECRET" },
+      verifyResult: { ok: true },
+    });
+
+    const loginRes = await request(app)
+      .post("/api/session/login")
+      .set("Host", "bot.example.com")
+      .send({
+        username: "alice",
+        password: "pw-alice-pw",
+        "cf-turnstile-response": "tok-login",
+      });
+    expect(loginRes.status).toBe(200);
+    extractCookie(loginRes);
+    expect(verifyMock).toHaveBeenCalledWith(
+      expect.objectContaining({
+        secretKey: "0xSECRET",
+        token: "tok-login",
+        expectedAction: "login",
+      }),
+    );
+
+    const guestRes = await request(app)
+      .post("/api/session/guest")
+      .send({ "cf-turnstile-response": "tok-guest" });
+    expect(guestRes.status).toBe(200);
+    expect(guestRes.body.role).toBe("guest");
+    extractCookie(guestRes);
+  });
+
+  it("does not invoke Turnstile on /login or /guest when disabled", async () => {
+    const { app, verifyMock } = await mountTurnstileApp({
+      turnstile: { enabled: false, siteKey: "0xSITE", secretKey: "0xSECRET" },
+      verifyResult: { ok: false, reason: "should_not_run" },
+    });
+
+    const loginRes = await request(app)
+      .post("/api/session/login")
+      .send({ username: "alice", password: "pw-alice-pw" });
+    expect(loginRes.status).toBe(200);
+
+    const guestRes = await request(app).post("/api/session/guest").send({});
+    expect(guestRes.status).toBe(200);
+    expect(verifyMock).not.toHaveBeenCalled();
   });
 });
