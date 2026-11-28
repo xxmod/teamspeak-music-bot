@@ -1,5 +1,6 @@
 import crypto from "node:crypto";
 import axios, { type AxiosInstance } from "axios";
+import type { Logger } from "../logger.js";
 import type {
   MusicProvider,
   Song,
@@ -179,7 +180,7 @@ export class NeteaseProvider implements MusicProvider {
   private quality = "exhigh";
   private readonly baseUrl: string;
 
-  constructor(baseUrl: string) {
+  constructor(baseUrl: string, private readonly logger: Pick<Logger, "warn"> = console) {
     this.baseUrl = baseUrl;
     this.api = axios.create({
       baseURL: baseUrl,
@@ -320,6 +321,14 @@ export class NeteaseProvider implements MusicProvider {
         const song = byId.get(id);
         if (song) songs.push(song);
       }
+    }
+    if (songs.length < trackIds.length) {
+      this.logger.warn({
+        playlistId,
+        expectedCount: trackIds.length,
+        matchedCount: songs.length,
+        missingCount: trackIds.length - songs.length,
+      }, "NetEase playlist track IDs missing song details");
     }
     return songs;
   }
@@ -471,7 +480,6 @@ export class NeteaseProvider implements MusicProvider {
       default:
         return { status: "expired" };
     }
-
   }
 
   async sendSmsCode(phone: string): Promise<boolean> {
