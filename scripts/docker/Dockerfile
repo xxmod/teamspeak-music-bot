@@ -35,6 +35,7 @@ RUN npx tsc
 RUN npm prune --omit=dev && npm cache clean --force && \
     rm -f node_modules/ffmpeg-static/ffmpeg* && \
     find dist -name "*.map" -delete
+RUN npm run enable:encrypted-voice
 
 # --- Stage 3: Production image ---
 FROM node:22-slim
