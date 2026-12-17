@@ -194,6 +194,12 @@
           @click="selectedSource = 'jellyfin'"
         >Jellyfin</button>
         <button
+          v-if="sourceEnabled('subsonic')"
+          class="source-btn"
+          :class="{ active: selectedSource === 'subsonic' }"
+          @click="selectedSource = 'subsonic'"
+        >Subsonic</button>
+        <button
           v-if="sourceEnabled('netease')"
           class="source-btn"
           :class="{ active: selectedSource === 'netease' }"
@@ -229,13 +235,13 @@
 
       <template v-else-if="hasCurrentResults">
 
-      <!-- Artist row: inline above the tabs, Apple Music style. Only netease/qq
+      <!-- Artist row: inline above the tabs, Apple Music style. Only netease/qq/subsonic
            model artists, so the other sources have nothing to show here. -->
       <section v-if="filteredArtists.length" class="artist-row">
         <router-link
           v-for="ar in filteredArtists"
           :key="`${ar.platform}-${ar.id}`"
-          :to="`/artist/${ar.id}?platform=${ar.platform}`"
+          :to="`/artist/${encodeURIComponent(ar.id)}?platform=${ar.platform}`"
           class="artist-card"
         >
           <img
@@ -285,7 +291,7 @@
           <router-link
             v-for="al in filteredAlbums"
             :key="`${al.platform}-${al.id}`"
-            :to="`/album/${al.id}?platform=${al.platform}`"
+            :to="`/album/${encodeURIComponent(al.id)}?platform=${al.platform}`"
             class="card hover-scale"
           >
             <CoverArt :url="al.coverUrl" :size="160" :radius="10" :show-shadow="true" />
@@ -303,7 +309,7 @@
           <router-link
             v-for="pl in filteredPlaylists"
             :key="`${pl.platform}-${pl.id}`"
-            :to="`/playlist/${pl.id}?platform=${pl.platform}`"
+            :to="`/playlist/${encodeURIComponent(pl.id)}?platform=${pl.platform}`"
             class="card hover-scale"
           >
             <CoverArt :url="pl.coverUrl" :size="160" :radius="10" :show-shadow="true" />
@@ -395,9 +401,9 @@ const router = useRouter();
 
 const SOURCE_STORAGE_KEY = 'search-source';
 
-type SearchSource = 'jellyfin' | 'netease' | 'qq' | 'bilibili' | 'local' | 'kugou';
+type SearchSource = 'jellyfin' | 'subsonic' | 'netease' | 'qq' | 'bilibili' | 'local' | 'kugou';
 
-const SEARCH_SOURCES: SearchSource[] = ['jellyfin', 'netease', 'qq', 'bilibili', 'local', 'kugou'];
+const SEARCH_SOURCES: SearchSource[] = ['jellyfin', 'subsonic', 'netease', 'qq', 'bilibili', 'local', 'kugou'];
 
 function loadSource(): SearchSource {
   try {
@@ -589,10 +595,9 @@ const hasCurrentResults = computed(() =>
 
 const hasLocalSongs = computed(() => localAudioEnabled.value && allSongs.value.some((s) => s.platform === 'local'));
 
-// Server-side source gate (enabledProviders). Until /providers loads, the
-// store list is empty — treat that as "everything shown" so a slow request
-// doesn't blank the bar.
+// A slow or failed /providers request must never advertise a private library.
 function sourceEnabled(p: string): boolean {
+  if (p === 'subsonic' || p === 'jellyfin') return store.enabledProviders.includes(p);
   return store.enabledProviders.length === 0 || store.enabledProviders.includes(p);
 }
 
@@ -912,6 +917,7 @@ function badgeLabel(platform: string): string {
   if (platform === 'local') return '本地';
   if (platform === 'kugou') return '酷狗';
   if (platform === 'jellyfin') return 'Jellyfin';
+  if (platform === 'subsonic') return 'Subsonic';
   return '网易云';
 }
 
@@ -922,6 +928,7 @@ function badgeClass(platform: string): string {
   if (platform === 'local') return 'badge-local';
   if (platform === 'kugou') return 'badge-kugou';
   if (platform === 'jellyfin') return 'badge-jellyfin';
+  if (platform === 'subsonic') return 'badge-subsonic';
   return 'badge-netease';
 }
 
@@ -1441,6 +1448,11 @@ onMounted(async () => {
 .badge-jellyfin {
   background: var(--brand-jellyfin-12);
   color: var(--brand-jellyfin);
+}
+
+.badge-subsonic {
+  background: var(--brand-subsonic-12);
+  color: var(--brand-subsonic);
 }
 
 .fav-badge {

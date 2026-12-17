@@ -5,6 +5,7 @@ import type {
   GuestModeConfig,
   SpotifyConfig,
   JellyfinConfig,
+  SubsonicConfig,
   GateableProvider,
   MusicDownloadConfig,
   TurnstileConfig,
@@ -13,6 +14,9 @@ import type {
 import {
   saveConfig,
   GATEABLE_PROVIDERS,
+  isProviderEnabled,
+  mergeSubsonicConfig,
+  subsonicRestUrl,
   DEFAULT_MUSIC_DOWNLOAD_CONFIG,
   DEFAULT_TURNSTILE_CONFIG,
   DEFAULT_APPLE_MUSIC_CONFIG,
@@ -54,6 +58,7 @@ export function createBotRouter(
   // JellyfinProvider.configure.
   jellyfinProvider?: { configure(cfg: JellyfinConfig): void },
   appleMusicService?: { configure(cfg: AppleMusicConfig): void },
+  subsonicProvider?: { configure(cfg: SubsonicConfig): void },
 ): Router {
   const router = Router();
 
@@ -77,6 +82,11 @@ export function createBotRouter(
     userId: config.jellyfin.userId,
     hasPassword: config.jellyfin.password.length > 0,
     hasApiKey: config.jellyfin.apiKey.length > 0,
+  });
+  const maskedSubsonic = () => ({
+    serverUrl: config.subsonic.serverUrl,
+    username: config.subsonic.username,
+    hasPassword: config.subsonic.password.length > 0,
   });
 
   const getMusicDownload = (): MusicDownloadConfig => ({
@@ -120,7 +130,7 @@ export function createBotRouter(
 
   // GET /api/bot/settings — 读取全局 bot 行为设置
   // NOTE: must be registered before "/:id" so it isn't shadowed by the param route.
-  router.get("/settings", requireNotGuest, (_req, res) => {
+  router.get("/settings", requireNotGuest, (req, res) => {
     res.json({
       idleTimeoutMinutes: config.idleTimeoutMinutes ?? 0,
       autoPauseOnEmpty: config.autoPauseOnEmpty,
@@ -133,6 +143,8 @@ export function createBotRouter(
       guestMode: config.guestMode,
       spotify: maskedSpotify(),
       jellyfin: maskedJellyfin(),
+      subsonic: req.user?.role === "admin" || req.user?.capabilities?.has("bot.manage")
+        ? maskedSubsonic() : undefined,
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
       musicDownload: getMusicDownload(),
@@ -220,6 +232,27 @@ export function createBotRouter(
         proxyUrl: nextProxyUrl,
         mediaUserToken: nextToken,
       };
+    }
+
+    const sub = req.body?.subsonic;
+    const subsonic = sub && typeof sub === "object" && !Array.isArray(sub)
+      ? mergeSubsonicConfig(config.subsonic, sub)
+      : undefined;
+    const ep = req.body?.enabledProviders;
+    const wasSubsonicEnabled = isProviderEnabled(config, "subsonic");
+    const subsonicEnabled = Array.isArray(ep) ? ep.includes("subsonic") : wasSubsonicEnabled;
+    const connectionChanged = subsonic && (subsonic.serverUrl !== config.subsonic.serverUrl ||
+      subsonic.username !== config.subsonic.username || subsonic.password !== config.subsonic.password);
+    if (subsonic?.serverUrl && !subsonicRestUrl(subsonic.serverUrl)) {
+      res.status(400).json({ error: "请输入有效的 Subsonic HTTP(S) 服务器地址" });
+      return;
+    }
+    if (subsonicEnabled && (subsonic || !wasSubsonicEnabled)) {
+      const connection = subsonic ?? config.subsonic;
+      if (!subsonicRestUrl(connection.serverUrl) || !connection.username || !connection.password) {
+        res.status(400).json({ error: "启用 Subsonic 需要服务器地址、用户名和密码" });
+        return;
+      }
     }
 
     const {
@@ -373,12 +406,9 @@ export function createBotRouter(
     // An empty array is a valid "all gateable sources off". NOTE: the NetEase/QQ
     // sidecar API servers are only started at boot, so newly enabling those two
     // still needs a restart; jellyfin and the rest take effect immediately.
-    const ep = req.body?.enabledProviders;
-    if (Array.isArray(ep)) {
-      config.enabledProviders = ep.filter((p: unknown): p is GateableProvider =>
-        (GATEABLE_PROVIDERS as readonly string[]).includes(p as string),
-      );
-    }
+    const enabledProviders = Array.isArray(ep)
+      ? ep.filter((p: unknown): p is GateableProvider => (GATEABLE_PROVIDERS as readonly string[]).includes(p as string))
+      : config.enabledProviders;
 
     // defaultPlatform (issue #126): the operator-chosen default source for
     // platform-less commands/REST/WebUI calls. Reconciled AFTER enabledProviders
@@ -387,20 +417,13 @@ export function createBotRouter(
     //      keeping the persisted config consistent with loadConfig's invariant.
     //   2) Apply an explicit change — `null`/`""` clears it (back to priority
     //      order); a known+enabled provider sets it; anything else is ignored.
-    if (config.defaultPlatform && !config.enabledProviders.includes(config.defaultPlatform)) {
-      config.defaultPlatform = null;
-    }
-    if ("defaultPlatform" in req.body) {
-      const dp = req.body.defaultPlatform;
-      if (dp === null || dp === "") {
-        config.defaultPlatform = null;
-      } else if (
-        typeof dp === "string" &&
-        (GATEABLE_PROVIDERS as readonly string[]).includes(dp) &&
-        config.enabledProviders.includes(dp as GateableProvider)
-      ) {
-        config.defaultPlatform = dp as GateableProvider;
-      }
+    let defaultPlatform = config.defaultPlatform && enabledProviders.includes(config.defaultPlatform)
+      ? config.defaultPlatform : null;
+    const dp = req.body.defaultPlatform;
+    if (dp === null || dp === "") {
+      defaultPlatform = null;
+    } else if (typeof dp === "string" && enabledProviders.includes(dp as GateableProvider)) {
+      defaultPlatform = dp as GateableProvider;
     }
 
     const md = req.body?.musicDownload;
@@ -437,7 +460,12 @@ export function createBotRouter(
       config.appleMusic = nextAppleMusic;
     }
 
-    saveConfig(configPath, config);
+    const providerSettings = { enabledProviders, defaultPlatform, subsonic: subsonic ?? config.subsonic };
+    saveConfig(configPath, { ...config, ...providerSettings });
+    Object.assign(config, providerSettings);
+    if (connectionChanged || wasSubsonicEnabled !== subsonicEnabled) {
+      subsonicProvider?.configure(config.subsonic);
+    }
 
     if (nextAppleMusic) {
       appleMusicService?.configure(config.appleMusic);
@@ -472,6 +500,7 @@ export function createBotRouter(
 
     // 通知所有 bot 实例更新
     for (const bot of botManager.getAllBots()) {
+      if (wasSubsonicEnabled && (!subsonicEnabled || connectionChanged)) bot.invalidateSubsonicPlayback();
       if (hasIdle) bot.updateIdleTimeout(config.idleTimeoutMinutes);
       if (hasAutoPause) bot.updateAutoPause(config.autoPauseOnEmpty);
       if (hasVoiceDucking) bot.updateVoiceDucking(config.voiceDucking);
@@ -489,6 +518,7 @@ export function createBotRouter(
       guestMode: config.guestMode,
       spotify: maskedSpotify(),
       jellyfin: maskedJellyfin(),
+      subsonic: maskedSubsonic(),
       enabledProviders: config.enabledProviders,
       defaultPlatform: config.defaultPlatform,
       musicDownload: getMusicDownload(),

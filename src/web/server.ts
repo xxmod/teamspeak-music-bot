@@ -28,6 +28,7 @@ import type { SpotifyOAuth } from "../music/spotify/spotify-oauth.js";
 import type { SpotifyProvider } from "../music/spotify/provider.js";
 import type { JellyfinProvider } from "../music/jellyfin.js";
 import type { AppleMusicPlaylistService } from "../music/applemusic/index.js";
+import type { SubsonicProvider } from "../music/subsonic.js";
 import { resolveSpotifyBackendKind } from "../music/spotify/backend-select.js";
 import {
   isGoLibrespotPresent,
@@ -58,6 +59,7 @@ export interface WebServerOptions {
   spotifyProvider: MusicProvider;
   jellyfinProvider: MusicProvider;
   appleMusicService?: AppleMusicPlaylistService;
+  subsonicProvider?: SubsonicProvider;
   database: BotDatabase;
   config: BotConfig;
   configPath: string;
@@ -183,11 +185,12 @@ export function createWebServer(options: WebServerOptions): WebServer {
       // (see index.ts); WebServerOptions types it as the wider MusicProvider.
       options.jellyfinProvider as JellyfinProvider,
       options.appleMusicService,
+      options.subsonicProvider,
     )
   );
   app.use(
     "/api/music",
-    createMusicRouter(options.neteaseProvider, options.qqProvider, options.bilibiliProvider, logger, options.localProvider, options.config, options.kugouProvider, options.spotifyProvider, options.jellyfinProvider, options.configPath, options.database, options.appleMusicService)
+    createMusicRouter(options.neteaseProvider, options.qqProvider, options.bilibiliProvider, logger, options.localProvider, options.config, options.kugouProvider, options.spotifyProvider, options.jellyfinProvider, options.configPath, options.database, options.appleMusicService, options.subsonicProvider)
   );
   app.use(
     "/api/user/cookies",
@@ -207,10 +210,11 @@ export function createWebServer(options: WebServerOptions): WebServer {
     options.botManager, logger, options.database,
     options.neteaseProvider, options.qqProvider, options.bilibiliProvider,
     options.appleMusicService,
+    options.config,
   ));
   app.use(
     "/api/auth",
-    createAuthRouter(options.neteaseProvider, options.qqProvider, options.bilibiliProvider, logger, options.cookieStore, options.kugouProvider, options.spotifyProvider, options.jellyfinProvider, options.config, options.appleMusicService)
+    createAuthRouter(options.neteaseProvider, options.qqProvider, options.bilibiliProvider, logger, options.cookieStore, options.kugouProvider, options.spotifyProvider, options.jellyfinProvider, options.config, options.appleMusicService, options.subsonicProvider)
   );
   if (options.spotifyOAuth) {
     app.use(

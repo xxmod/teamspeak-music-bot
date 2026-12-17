@@ -13,6 +13,7 @@ import { LocalMusicProvider } from "./music/local.js";
 import { KugouProvider } from "./music/kugou.js";
 import { JellyfinProvider } from "./music/jellyfin.js";
 import { AppleMusicPlaylistService } from "./music/applemusic/index.js";
+import { SubsonicProvider } from "./music/subsonic.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
 import { SpotifyOAuth, createFileOAuthTokenStore } from "./music/spotify/spotify-oauth.js";
 import { createCookieStore } from "./music/auth.js";
@@ -118,6 +119,7 @@ async function main() {
   // cookies; a Jellyfin server that is unreachable at boot must not block
   // startup — the provider authenticates lazily on first use.
   const jellyfinProvider = new JellyfinProvider(logger);
+  const subsonicProvider = new SubsonicProvider(config.subsonic, logger);
   jellyfinProvider.configure(config.jellyfin);
   const jellyfinAuth = cookieStore.load("jellyfin");
   if (jellyfinAuth) jellyfinProvider.setCookie(jellyfinAuth);
@@ -131,6 +133,7 @@ async function main() {
   bilibiliProvider.setQuality(config.audioQuality.bilibili);
   kugouProvider.setQuality(config.audioQuality.kugou);
   jellyfinProvider.setQuality(config.audioQuality.jellyfin);
+  subsonicProvider.setQuality(config.audioQuality.subsonic);
 
   const permissions = createPermissionStore(db.db);
 
@@ -176,7 +179,8 @@ async function main() {
     SPOTIFY_DATA_DIR,
     spotifyOAuth,
     jellyfinProvider,
-    appleMusicService
+    appleMusicService,
+    subsonicProvider,
   );
   await botManager.loadSavedBots();
 
@@ -191,6 +195,7 @@ async function main() {
     spotifyProvider,
     jellyfinProvider,
     appleMusicService,
+    subsonicProvider,
     database: db,
     avatarStore,
     config,

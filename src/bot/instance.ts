@@ -41,6 +41,7 @@ import {
   type VoiceDuckingConfig,
 } from "../data/config.js";
 import type { JellyfinPlaybackReporter } from "../music/jellyfin.js";
+import type { SubsonicProvider } from "../music/subsonic.js";
 import { BotProfileManager } from "./profile.js";
 import type { AvatarStore } from "../data/avatars.js";
 import {
@@ -75,6 +76,21 @@ const PLAY_MODE_BY_VALUE: Record<string, PlayMode> = {
 // Keep a disconnected bot id classified as managed briefly so UDP packets
 // already in flight cannot make another local bot duck during teardown.
 const MANAGED_VOICE_CLIENT_RELEASE_GRACE_MS = 1_000;
+const SUBSONIC_SCROBBLE_MIN_MS = 30_000;
+const SUBSONIC_SCROBBLE_MAX_MS = 4 * 60_000;
+
+interface ResolvedPlayback {
+  song: QueuedSong;
+  url: string;
+  quality?: string;
+  isTrial: boolean;
+  scrobble?: {
+    report: (submission: boolean) => Promise<void>;
+    listenedMs: number;
+    thresholdMs: number;
+    nowPlaying?: Promise<void>;
+  };
+}
 
 /** Fallback message when Spotify audio can't be served (backend unavailable
  *  OR a per-track playTrack failure against a dead/failed sidecar). */
@@ -125,6 +141,7 @@ export interface BotInstanceOptions {
   spotifyProvider?: MusicProvider;
   jellyfinProvider?: MusicProvider;
   appleMusicService?: AppleMusicPlaylistService;
+  subsonicProvider?: SubsonicProvider;
   database: BotDatabase;
   config: BotConfig;
   logger: Logger;
@@ -241,6 +258,8 @@ export class BotInstance extends EventEmitter {
   private spotifyProvider: MusicProvider;
   private jellyfinProvider: MusicProvider;
   private appleMusicService?: AppleMusicPlaylistService;
+  private subsonicProvider?: SubsonicProvider;
+  private subsonicSession?: symbol;
   private database: BotDatabase;
   private config: BotConfig;
   private logger: Logger;
@@ -267,6 +286,8 @@ export class BotInstance extends EventEmitter {
   private lastSearchResults: Song[] = [];
   /** 当前曲实际播放时长（试听片段秒数或完整 duration）；resolveAndPlay 赋值。 */
   private effectiveDuration: number | undefined;
+  /** Format metadata belongs to the selected queue entry and its current URL. */
+  private currentStream?: ResolvedPlayback;
   /** Resume attempts for the current song's stream (#161); see resumeInterruptedStream. */
   private streamRecovery: {
     song: QueuedSong;
@@ -300,6 +321,7 @@ export class BotInstance extends EventEmitter {
     this.spotifyProvider = options.spotifyProvider ?? options.neteaseProvider;
     this.jellyfinProvider = options.jellyfinProvider ?? options.neteaseProvider;
     this.appleMusicService = options.appleMusicService;
+    this.subsonicProvider = options.subsonicProvider;
     this.database = options.database;
     this.config = options.config;
     this.logger = options.logger.child({ botId: this.id });
@@ -384,6 +406,8 @@ export class BotInstance extends EventEmitter {
       this.logger,
       profileConfig,
       options.tsOptions.nickname,
+      (coverUrl) => isProviderEnabled(this.config, "subsonic")
+        ? this.subsonicProvider?.getProfileCover(coverUrl) : undefined,
     );
 
     // Best-effort: a corrupted/locked avatar file must not block bot startup.
@@ -413,8 +437,18 @@ export class BotInstance extends EventEmitter {
   }
 
   private setupPlayerEvents(): void {
-    this.player.on("frame", (opusFrame: Buffer) => {
+    this.player.on("frame", (opusFrame: Buffer, decodedMs?: number) => {
       const result = this.tsClient.sendVoiceData(opusFrame);
+      const playback = this.currentStream;
+      if (decodedMs && result === "accepted" && playback?.scrobble && this.connected &&
+          this.queue.current() === playback.song && this.player.getState() === "playing") {
+        const scrobble = playback.scrobble;
+        scrobble.listenedMs += decodedMs;
+        scrobble.nowPlaying ??= scrobble.report(false).catch(() => {
+          this.logger.debug({ songId: playback.song.id }, "Subsonic now playing report failed");
+        });
+        if (scrobble.listenedMs >= scrobble.thresholdMs) this.submitSubsonicPlay(playback);
+      }
       // A terminal fault can outlive a pause, queue change, or URL recovery.
       // Retry the actual send first so a repaired transport can clear it.
       if (result === "failed" && this.connected && this.player.getState() === "playing") {
@@ -423,12 +457,21 @@ export class BotInstance extends EventEmitter {
       }
     });
 
-    this.player.on("trackEnd", () => {
+    this.player.on("trackEnd", (reason?: "clean-eof") => {
       const endedSong = this.queue.current();
       const endedSession = this.player.getPlaybackSessionId();
-
       this.finishCurrentPlayingTrack?.(true);
 
+      const playback = this.currentStream;
+      if (reason === "clean-eof" && this.connected && playback?.scrobble && playback.song === endedSong &&
+          this.player.getState() === "idle") {
+        const durationMs = (this.effectiveDuration ?? playback.song.duration) * 1000;
+        // Short tracks may finish before the 30-second threshold. Allow a
+        // small rounding tolerance while still requiring almost all the audio.
+        const toleranceMs = Math.min(1_000, durationMs / 10);
+        if (durationMs > 0 && durationMs <= SUBSONIC_SCROBBLE_MIN_MS &&
+            playback.scrobble.listenedMs >= durationMs - toleranceMs) this.submitSubsonicPlay(playback);
+      }
       this.resumeInterruptedStream()
         .catch(() => {
           this.logger.warn({ sessionId: endedSession, reason: "recovery-error" }, "Stream resume failed");
@@ -1060,7 +1103,27 @@ export class BotInstance extends EventEmitter {
     if (platform === "kugou") return this.kugouProvider;
     if (platform === "spotify") return this.spotifyProvider;
     if (platform === "jellyfin") return this.jellyfinProvider;
+    if (platform === "subsonic") {
+      this.assertProviderEnabled(platform);
+      if (!this.subsonicProvider) throw new Error("Subsonic 音源未配置");
+      return this.subsonicProvider;
+    }
     return platform === "qq" ? this.qqProvider : this.neteaseProvider;
+  }
+
+  /** Revoke old stream URLs on disable or server/account change, including
+   *  a pending URL lookup. Leave the queue and unrelated playback intact. */
+  invalidateSubsonicPlayback(): void {
+    this.subsonicSession = Symbol();
+    if (this.lastSearchResults?.some(song => song.platform === "subsonic")) this.lastSearchResults = [];
+    if (this.streamRecovery?.song.platform === "subsonic") this.streamRecovery = null;
+    if (this.currentStream?.song.platform !== "subsonic") return;
+    this.currentStream = undefined;
+    this.effectiveDuration = undefined;
+    this.player.stop();
+    this.autoPaused = false;
+    void this.profileManager.onSongChange(null).catch(() => this.logger.warn("Profile restore failed"));
+    this.emit("stateChange");
   }
 
   /** Friendly gate for user-selected platforms (flags / URLs / REST params). */
@@ -1090,6 +1153,7 @@ export class BotInstance extends EventEmitter {
     ["s", "spotify"],
     ["n", "netease"],
     ["j", "jellyfin"],
+    ["u", "subsonic"],
   ];
 
   private getProvider(flags: Set<string>): MusicProvider {
@@ -1125,6 +1189,13 @@ export class BotInstance extends EventEmitter {
 
   /** Resolve URL for a song and start playing it. Skips to next if URL fails. */
   async resolveAndPlay(song: QueuedSong): Promise<boolean> {
+    const subsonicSession = song.platform === "subsonic" ? this.subsonicSession : undefined;
+    const isSubsonicInvalidated = () =>
+      song.platform === "subsonic" &&
+      (!isProviderEnabled(this.config, "subsonic") || this.subsonicSession !== subsonicSession);
+    if (isSubsonicInvalidated()) {
+      return false;
+    }
     if (!this.connected) {
       this.logger.warn({ songId: song.id, name: song.name }, "resolveAndPlay called on disconnected bot — skipping");
       return false;
@@ -1147,9 +1218,16 @@ export class BotInstance extends EventEmitter {
           song.id = detail.id;
         }
       }
+      let reportSubsonicPlay: ((submission: boolean) => Promise<void>) | undefined;
+      if (song.platform === "subsonic") {
+        reportSubsonicPlay = this.subsonicProvider?.createScrobble(song.id);
+      }
       const result = await provider.getSongUrl(song.id);
       if (!result?.url) {
         this.logger.warn({ songId: song.id, name: song.name }, "No URL available, skipping");
+        return false;
+      }
+      if (isSubsonicInvalidated()) {
         return false;
       }
       // Re-check connection state AFTER the network round-trip — the URL
@@ -1236,6 +1314,7 @@ export class BotInstance extends EventEmitter {
         // stall watchdog is disabled for the external stream anyway).
         this.effectiveDuration = song.duration;
         this.autoPaused = false;
+        this.currentStream = { song, url: result.url, isTrial: false };
         this.database.addPlayHistory({
           botId: this.id,
           songId: song.id,
@@ -1257,7 +1336,8 @@ export class BotInstance extends EventEmitter {
           this.logger.warn({ err }, "Failed to pause Spotify sidecar on source switch"));
         this.currentSourceIsSpotify = false;
       }
-      song.url = result.url;
+      // OpenSubsonic stream URLs carry reusable authentication parameters.
+      if (song.platform !== "subsonic") song.url = result.url;
       // 试听片段用试听时长（让 player nearEnd 正确触发自动切歌）；完整曲回退 song.duration
       this.effectiveDuration = result.trialDuration ?? song.duration;
       if (result.trialDuration) {
@@ -1268,6 +1348,22 @@ export class BotInstance extends EventEmitter {
         song.name = song.name.slice("（VIP试听）".length);
       }
 
+      const duration = this.effectiveDuration ?? 0;
+      this.currentStream = {
+        song,
+        url: result.url,
+        quality: result.quality,
+        isTrial: result.trialDuration !== undefined,
+        scrobble: reportSubsonicPlay && {
+          report: reportSubsonicPlay,
+          listenedMs: 0,
+          thresholdMs: Math.min(
+            SUBSONIC_SCROBBLE_MAX_MS,
+            Math.max(SUBSONIC_SCROBBLE_MIN_MS, Number.isFinite(duration) ? duration * 500 : 0),
+          ),
+        },
+      };
+
       this.finishCurrentPlayingTrack?.(false);
       this.currentPlayingTrack = { song, reported: false };
 
@@ -1276,11 +1372,7 @@ export class BotInstance extends EventEmitter {
         gainDb = await this.resolveSongGain(song, result.url);
       }
 
-      if (gainDb !== 0) {
-        this.player.play(result.url, 0, this.effectiveDuration, gainDb);
-      } else {
-        this.player.play(result.url, 0, this.effectiveDuration);
-      }
+      this.playResolvedStream(result, 0, this.effectiveDuration, gainDb);
 
       if (this.config.audioNormalization?.enabled) {
         this.preAnalyzeNextTrack();
@@ -1401,8 +1493,28 @@ export class BotInstance extends EventEmitter {
     })().catch(() => {});
   }
 
+  private playResolvedStream(result: SongUrlResult, position: number, duration: number, gainDb = 0): void {
+    if (gainDb !== 0) this.player.play(result.url, position, duration, gainDb, result.httpHeaders);
+    else if (result.httpHeaders) this.player.play(result.url, position, duration, result.httpHeaders);
+    else this.player.play(result.url, position, duration);
+  }
+
+  private submitSubsonicPlay(playback: ResolvedPlayback): void {
+    const scrobble = playback.scrobble;
+    if (!scrobble?.nowPlaying) return;
+    // URL renewal reuses this playback object, preserving both the listening
+    // time and the submission decision across decoder sessions.
+    playback.scrobble = undefined;
+    const session = this.subsonicSession;
+    void scrobble.nowPlaying.then(() => {
+      if (session === this.subsonicSession && isProviderEnabled(this.config, "subsonic")) return scrobble.report(true);
+    }).catch(() => {
+      this.logger.debug({ songId: playback.song.id }, "Subsonic playback submission failed");
+    });
+  }
+
   /** Platforms whose CDN stream can die mid-file on long content (#89, #161). */
-  private static readonly RESUMABLE_PLATFORMS: ReadonlySet<Platform> = new Set(["bilibili"]);
+  private static readonly RESUMABLE_PLATFORMS: ReadonlySet<Platform> = new Set(["bilibili", "subsonic"]);
   /** A track that ends within this many seconds of its duration ended normally. */
   private static readonly STREAM_END_TOLERANCE_S = 30;
   private static readonly MAX_STREAM_RESUMES = 3;
@@ -1423,8 +1535,14 @@ export class BotInstance extends EventEmitter {
     if (!song || !this.connected || !BotInstance.RESUMABLE_PLATFORMS.has(song.platform)) {
       return false;
     }
+    const bilibili = song.platform === "bilibili";
+    const subsonic = song.platform === "subsonic";
+    if (subsonic && !isProviderEnabled(this.config, song.platform)) return false;
+    const playback = this.currentStream?.song === song &&
+      (subsonic || this.currentStream.url === song.url)
+      ? this.currentStream : undefined;
     const duration = this.effectiveDuration ?? song.duration;
-    const position = Math.floor(this.player.getElapsed());
+    const position = bilibili ? Math.floor(this.player.getElapsed()) : this.player.getElapsed();
     const endedSession = this.player.getPlaybackSessionId();
     if (!(duration > 0) || duration - position <= BotInstance.STREAM_END_TOLERANCE_S) {
       return false;
@@ -1481,9 +1599,9 @@ export class BotInstance extends EventEmitter {
         let result: Awaited<ReturnType<MusicProvider["getSongUrl"]>> = null;
         let reason = "no-url";
         try {
-          result = await this.getProviderFor(song.platform).getSongUrl(
-            song.id, undefined, { avoidHosts: state.failedHosts },
-          );
+          result = subsonic
+            ? await this.getProviderFor(song.platform).getSongUrl(song.id, playback?.quality, { refresh: true })
+            : await this.getProviderFor(song.platform).getSongUrl(song.id, undefined, { avoidHosts: state.failedHosts });
         } catch {
           reason = "lookup-error";
         }
@@ -1492,8 +1610,9 @@ export class BotInstance extends EventEmitter {
         if (result?.url) {
           // Lookup retries do not consume the actual decoder resume budget.
           state.attempts++;
-          song.url = result.url;
-          this.player.play(result.url, position, duration);
+          if (!subsonic) song.url = result.url;
+          if (playback) playback.url = result.url;
+          this.playResolvedStream(result, position, duration);
           state.session = this.player.getPlaybackSessionId();
           if (state.pauseRequested) this.player.pause();
           this.emit("stateChange");
@@ -1538,6 +1657,7 @@ export class BotInstance extends EventEmitter {
       if (sel > this.lastSearchResults.length)
         return { error: `Invalid selection #${sel}. ${p}search returned ${this.lastSearchResults.length} results.` };
       let song = this.lastSearchResults[sel - 1];
+      if (song.platform === "subsonic") this.assertProviderEnabled(song.platform);
       if (song.platform === "bilibili") {
         const detail = await this.getProviderFor("bilibili").getSongDetail(song.id);
         if (detail) song = { ...detail, platform: "bilibili" };
@@ -1969,7 +2089,8 @@ export class BotInstance extends EventEmitter {
     const provider = ref ? this.getProviderFor(ref.platform) : this.getProvider(cmd.flags);
 
     // Determine if input is a direct ID (numeric / Jellyfin GUID) or a name search
-    const id = this.extractId(cmd.args);
+    const explicitId = provider.platform === "subsonic" ? /^id:\s*(\S+)$/i.exec(cmd.args)?.[1] : undefined;
+    const id = explicitId ?? this.extractId(cmd.args);
     const isDirectId = this.looksLikeCollectionId(cmd.args);
 
     let playlistId: string;
@@ -2384,7 +2505,8 @@ export class BotInstance extends EventEmitter {
     if (!cmd.args) return "Usage: !album <album name or ID>";
     const provider = this.getProvider(cmd.flags);
 
-    const id = this.extractId(cmd.args);
+    const explicitId = provider.platform === "subsonic" ? /^id:\s*(\S+)$/i.exec(cmd.args)?.[1] : undefined;
+    const id = explicitId ?? this.extractId(cmd.args);
     const isDirectId = this.looksLikeCollectionId(cmd.args);
 
     let albumId: string;

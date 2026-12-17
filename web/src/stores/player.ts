@@ -16,12 +16,12 @@ export interface Song {
   album: string;
   duration: number;
   coverUrl: string;
-  platform: 'netease' | 'qq' | 'bilibili' | 'youtube' | 'local' | 'kugou' | 'spotify' | 'jellyfin';
+  platform: 'netease' | 'qq' | 'bilibili' | 'youtube' | 'local' | 'kugou' | 'spotify' | 'jellyfin' | 'subsonic';
   requestedBy?: string;
   playedAt?: string;
 }
 
-export type Source = 'jellyfin' | 'netease' | 'qq' | 'kugou' | 'spotify' | 'bilibili';
+export type Source = 'jellyfin' | 'subsonic' | 'netease' | 'qq' | 'kugou' | 'spotify' | 'bilibili';
 
 export interface BiliPart {
   part: number;
@@ -159,14 +159,15 @@ export const usePlayerStore = defineStore('player', {
     // Home page cache, split by source
     recommendPlaylists: { netease: [] as PlaylistItem[], qq: [] as PlaylistItem[], kugou: [] as PlaylistItem[], spotify: [] as PlaylistItem[] },
     dailySongs:         { netease: [] as Song[],         qq: [] as Song[],         kugou: [] as Song[], spotify: [] as Song[] },
-    userPlaylists:      { jellyfin: [] as PlaylistItem[], netease: [] as PlaylistItem[], qq: [] as PlaylistItem[], kugou: [] as PlaylistItem[], spotify: [] as PlaylistItem[], bilibili: [] as PlaylistItem[] },
+    userPlaylists:      { jellyfin: [] as PlaylistItem[], subsonic: [] as PlaylistItem[], netease: [] as PlaylistItem[], qq: [] as PlaylistItem[], kugou: [] as PlaylistItem[], spotify: [] as PlaylistItem[], bilibili: [] as PlaylistItem[] },
     bilibiliPopular: [] as Song[],
     // Jellyfin home sections (shown only when the optional source is enabled)
     jellyfinLatestAlbums: [] as AlbumItem[],
     jellyfinMostPlayed: [] as Song[],
     jellyfinFavorites: [] as Song[],
     jellyfinGenres: [] as { id: string; name: string }[],
-    authStatus: { jellyfin: false, netease: false, qq: false, kugou: false, spotify: false },
+    subsonicLatestAlbums: [] as AlbumItem[],
+    authStatus: { jellyfin: false, subsonic: false, netease: false, qq: false, kugou: false, spotify: false },
     userCookies: {} as Record<string, { configured: boolean; updatedAt: number }>,
     lastFetchTime: 0,
 
@@ -232,6 +233,7 @@ export const usePlayerStore = defineStore('player', {
       const s: Source[] = [];
       const has = (p: string) => this.enabledProviders.includes(p);
       if (has('jellyfin') && this.authStatus.jellyfin) s.push('jellyfin');
+      if (has('subsonic') && this.authStatus.subsonic) s.push('subsonic');
       if (has('netease') && (this.authStatus.netease || this.userCookies.netease?.configured)) s.push('netease');
       if (has('qq') && (this.authStatus.qq || this.userCookies.qq?.configured)) s.push('qq');
       if (has('kugou') && (this.authStatus.kugou || this.userCookies.kugou?.configured)) s.push('kugou');
@@ -1004,12 +1006,24 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
+    setProviders(enabled: string[], preferred?: string | null) {
+      this.enabledProviders = enabled;
+      if (!enabled.includes('subsonic')) {
+        this.authStatus.subsonic = false;
+        this.userPlaylists.subsonic = [];
+        this.subsonicLatestAlbums = [];
+      }
+      if (preferred) this.defaultSource = preferred;
+      else if (!enabled.includes(this.defaultSource)) this.defaultSource = enabled[0] ?? 'netease';
+    },
+
     /** Load the server-side source gate (enabledProviders + default). */
     async fetchProviders() {
+      const previous = this.enabledProviders;
       try {
         const res = await axios.get('/api/music/providers');
-        this.enabledProviders = res.data.enabled ?? [];
-        if (typeof res.data.default === 'string') this.defaultSource = res.data.default;
+        // A settings save may have superseded this request.
+        if (previous === this.enabledProviders) this.setProviders(res.data.enabled ?? [], res.data.default);
       } catch {
         // keep previous values (backend briefly unavailable)
       }
@@ -1027,16 +1041,18 @@ export const usePlayerStore = defineStore('player', {
       // Always check auth status and user cookies first — if either changed since the cached
       // fetch (e.g., user logged in/out or updated personal cookie), the
       // cached playlists belong to a different user and we MUST refetch.
-      const [jfAuthRes, neAuthRes, qqAuthRes, kugouAuthRes, spAuthRes, userCookiesRes] = await Promise.allSettled([
+      const [jfAuthRes, neAuthRes, qqAuthRes, kugouAuthRes, spAuthRes, userCookiesRes, subsonicAuthRes] = await Promise.allSettled([
         has('jellyfin') ? axios.get('/api/auth/status', { params: { platform: 'jellyfin' } }) : skip,
         has('netease') ? axios.get('/api/auth/status', { params: { platform: 'netease' } }) : skip,
         has('qq') ? axios.get('/api/auth/status', { params: { platform: 'qq' } }) : skip,
         has('kugou') ? axios.get('/api/auth/status', { params: { platform: 'kugou' } }) : skip,
         has('spotify') ? axios.get('/api/auth/status', { params: { platform: 'spotify' } }) : skip,
         axios.get('/api/user/cookies'),
+        has('subsonic') ? axios.get('/api/auth/status', { params: { platform: 'subsonic' } }) : skip,
       ]);
       const newAuth = {
         jellyfin: jfAuthRes.status === 'fulfilled' && !!jfAuthRes.value.data?.loggedIn,
+        subsonic: subsonicAuthRes.status === 'fulfilled' && !!subsonicAuthRes.value.data?.loggedIn,
         netease: neAuthRes.status === 'fulfilled' && !!neAuthRes.value.data?.loggedIn,
         qq:      qqAuthRes.status === 'fulfilled' && !!qqAuthRes.value.data?.loggedIn,
         kugou:   kugouAuthRes.status === 'fulfilled' && !!kugouAuthRes.value.data?.loggedIn,
@@ -1049,12 +1065,14 @@ export const usePlayerStore = defineStore('player', {
 
       const authChanged =
         newAuth.jellyfin !== this.authStatus.jellyfin ||
+        newAuth.subsonic !== this.authStatus.subsonic ||
         newAuth.netease !== this.authStatus.netease ||
         newAuth.qq !== this.authStatus.qq ||
         newAuth.kugou !== this.authStatus.kugou ||
         newAuth.spotify !== this.authStatus.spotify ||
         userCookiesChanged;
       this.authStatus.jellyfin = newAuth.jellyfin;
+      this.authStatus.subsonic = newAuth.subsonic;
       this.authStatus.netease = newAuth.netease;
       this.authStatus.qq = newAuth.qq;
       this.authStatus.kugou = newAuth.kugou;
@@ -1151,10 +1169,16 @@ export const usePlayerStore = defineStore('player', {
         ...kugouPromises,
         ...biliPromises,
         ...jellyfinPromises,
+        has('subsonic')
+          ? axios.get('/api/music/subsonic/latest-albums', { params: { limit: 10 } })
+          : Promise.resolve({ data: { albums: [] } }),
+        newAuth.subsonic
+          ? axios.get('/api/music/user/playlists', { params: { platform: 'subsonic' } })
+          : Promise.resolve(emptyPlaylists),
       ]);
 
       const [neRecPL, neDaily, neUserPL, qqRecPL, qqDaily, qqUserPL, kgRecPL, kgDaily, kgUserPL, bili, biliUserPL,
-        jfLatest, jfMost, jfFav, jfGenres, jfUserPL] = results;
+        jfLatest, jfMost, jfFav, jfGenres, jfUserPL, subsonicLatest, subsonicUserPL] = results;
 
       this.jellyfinLatestAlbums =
         jfLatest.status === 'fulfilled' ? (jfLatest.value.data.albums ?? []) : [];
@@ -1166,6 +1190,10 @@ export const usePlayerStore = defineStore('player', {
         jfGenres.status === 'fulfilled' ? (jfGenres.value.data.genres ?? []) : [];
       this.userPlaylists.jellyfin =
         jfUserPL.status === 'fulfilled' ? (jfUserPL.value.data.playlists ?? []) : [];
+      this.subsonicLatestAlbums =
+        subsonicLatest.status === 'fulfilled' ? (subsonicLatest.value.data.albums ?? []) : [];
+      this.userPlaylists.subsonic =
+        subsonicUserPL.status === 'fulfilled' ? (subsonicUserPL.value.data.playlists ?? []) : [];
 
       this.recommendPlaylists.netease =
         neRecPL.status === 'fulfilled' ? (neRecPL.value.data.playlists ?? []) : [];
