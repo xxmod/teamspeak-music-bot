@@ -202,6 +202,7 @@ export interface MusicProvider {
   getSongUrl(songId: string, quality?: string, options?: SongUrlRequestOptions): Promise<SongUrlResult | null>;
   setQuality(quality: string): void;
   getQuality(): string;
+  getFallbackQualities?(): string[];
   getSongDetail(songId: string): Promise<Song | null>;
   getPlaylistSongs(playlistId: string): Promise<Song[]>;
   getRecommendPlaylists(cookieOverride?: string): Promise<Playlist[]>;

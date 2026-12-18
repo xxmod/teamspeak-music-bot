@@ -1251,9 +1251,7 @@ export class BotInstance extends EventEmitter {
       }
       let selectedQuality: string | undefined;
       let result: SongUrlResult | null = null;
-      const fallbacks = typeof (provider as { getFallbackQualities?: () => string[] }).getFallbackQualities === "function"
-        ? (provider as { getFallbackQualities: () => string[] }).getFallbackQualities()
-        : [];
+      const fallbacks = provider.getFallbackQualities?.() ?? [];
       const qualities: (string | undefined)[] = [undefined, ...fallbacks];
       let lastError: unknown;
       for (const quality of qualities) {
