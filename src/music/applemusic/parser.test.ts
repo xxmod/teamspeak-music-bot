@@ -353,4 +353,148 @@ describe("AppleMusicPlaylistParser", () => {
     expect(badLib.ok).toBe(false);
     expect(badLib.libraryTokenOk).toBe(false);
   });
+
+  it("parses catalog album (?ls) and single track (?i=) via amp-api", async () => {
+    const token = makeJwt(3600);
+    const httpClient = makeMockHttp(async (url, cfg) => {
+      if (url.includes("/cn/browse")) {
+        return { data: `<script src="/assets/index-alb.js"></script>` };
+      }
+      if (url.includes("/assets/index-alb.js")) {
+        return { data: `"${token}"` };
+      }
+      if (url.includes("/v1/catalog/cn/albums/1676735354?")) {
+        expect(cfg?.headers?.Authorization).toBe(`Bearer ${token}`);
+        return {
+          data: {
+            data: [
+              {
+                id: "1676735354",
+                attributes: {
+                  name: "醜奴兒",
+                  artistName: "草東沒有派對",
+                  artwork: { url: "https://img/album/{w}x{h}bb.jpg" },
+                },
+                relationships: {
+                  tracks: {
+                    data: [
+                      {
+                        id: "1676735355",
+                        attributes: {
+                          name: "大風吹",
+                          artistName: "草東沒有派對",
+                          durationInMillis: 235000,
+                        },
+                      },
+                      {
+                        id: "1676735356",
+                        attributes: {
+                          name: "山海",
+                          artistName: "草東沒有派對",
+                          durationInMillis: 251000,
+                        },
+                      },
+                    ],
+                  },
+                },
+              },
+            ],
+          },
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const parser = new AppleMusicPlaylistParser({
+      getConfig: () => baseConfig,
+      httpClient,
+    });
+
+    const album = await parser.parseUrl(
+      "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls",
+    );
+    expect(album.kind).toBe("album");
+    expect(album.name).toBe("醜奴兒");
+    expect(album.description).toBe("草東沒有派對");
+    expect(album.coverUrl).toBe("https://img/album/400x400bb.jpg");
+    expect(album.tracks).toHaveLength(2);
+    expect(album.tracks[0]).toMatchObject({
+      id: "1676735355",
+      name: "大風吹",
+      album: "醜奴兒",
+      coverUrl: "https://img/album/400x400bb.jpg",
+      duration: 235,
+    });
+
+    const single = await parser.parseUrl(
+      "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?i=1676735356",
+    );
+    expect(single.kind).toBe("song");
+    expect(single.name).toBe("山海");
+    expect(single.tracks).toHaveLength(1);
+    expect(single.tracks[0].id).toBe("1676735356");
+  });
+
+  it("falls back to SSR serialized-server-data for album when amp-api fails", async () => {
+    const token = makeJwt(3600);
+    const ssrPayload = [
+      {
+        data: {
+          sections: [
+            {
+              itemKind: "containerHeader",
+              title: "醜奴兒",
+              subtitleLinks: [{ title: "草東沒有派對" }],
+              artwork: { dictionary: { url: "https://img/ssr-album/{w}x{h}bb.jpg" } },
+            },
+            {
+              itemKind: "trackLockup",
+              title: "爛泥",
+              subtitleLinks: [{ title: "草東沒有派對" }],
+              duration: 158000,
+              contentDescriptor: { identifiers: { storeAdamID: "1676735360" } },
+            },
+          ],
+        },
+      },
+    ];
+    const httpClient = makeMockHttp(async (url) => {
+      if (url.includes("/cn/browse")) {
+        return { data: `<script src="/assets/index-ssr.js"></script>` };
+      }
+      if (url.includes("/assets/index-ssr.js")) {
+        return { data: `"${token}"` };
+      }
+      if (url.includes("/v1/catalog/cn/albums/1676735354")) {
+        const err: any = new Error("Bad Gateway");
+        err.response = { status: 502 };
+        throw err;
+      }
+      if (url === "https://music.apple.com/cn/album/1676735354") {
+        return {
+          data: `<html><script id="serialized-server-data" type="application/json">${JSON.stringify(ssrPayload)}</script></html>`,
+        };
+      }
+      throw new Error(`Unexpected URL: ${url}`);
+    });
+
+    const parser = new AppleMusicPlaylistParser({
+      getConfig: () => baseConfig,
+      httpClient,
+    });
+
+    const album = await parser.parseUrl(
+      "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls",
+    );
+    expect(album.kind).toBe("album");
+    expect(album.name).toBe("醜奴兒");
+    expect(album.coverUrl).toBe("https://img/ssr-album/400x400bb.jpg");
+    expect(album.tracks).toHaveLength(1);
+    expect(album.tracks[0]).toMatchObject({
+      id: "1676735360",
+      name: "爛泥",
+      album: "醜奴兒",
+      duration: 158,
+    });
+  });
 });

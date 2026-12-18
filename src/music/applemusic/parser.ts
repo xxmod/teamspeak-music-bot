@@ -6,8 +6,11 @@ import { createHttpProxyAgent, maskProxyUrl, sanitizeProxyUrl } from "./http.js"
 import {
   formatArtworkUrl,
   parseAppleMusicPlaylistUrl,
+  parseAppleMusicUrl,
   type AppleMusicPlaylistData,
   type AppleMusicPlaylistRef,
+  type AppleMusicResourceRef,
+  type AppleMusicResourceType,
   type AppleMusicTestResult,
   type AppleMusicTrack,
 } from "./types.js";
@@ -156,7 +159,7 @@ function mapAmpTrack(item: any, index: number): AppleMusicTrack | null {
  */
 export function extractPlaylistFromSerializedServerData(
   html: string,
-  ref: AppleMusicPlaylistRef,
+  ref: AppleMusicPlaylistRef & { kind?: AppleMusicResourceType; trackId?: string },
 ): AppleMusicPlaylistData | null {
   const scriptMatch =
     /<script[^>]*\bid=["']serialized-server-data["'][^>]*>([\s\S]*?)<\/script>/i.exec(html);
@@ -216,7 +219,9 @@ export function extractPlaylistFromSerializedServerData(
     // Header section metadata (Apple Music web client schema)
     if (
       typeof rec.itemKind === "string" &&
-      rec.itemKind.toLowerCase().includes("playlistheader")
+      (rec.itemKind.toLowerCase().includes("playlistheader") ||
+        rec.itemKind.toLowerCase().includes("albumheader") ||
+        rec.itemKind.toLowerCase().includes("containerheader"))
     ) {
       if (!playlistName && typeof rec.title === "string" && rec.title.trim()) {
         playlistName = rec.title.trim();
@@ -226,7 +231,8 @@ export function extractPlaylistFromSerializedServerData(
           rec.modalPresentationDescriptor?.paragraphText ??
           rec.description?.standard ??
           rec.description?.short ??
-          (typeof rec.description === "string" ? rec.description : "");
+          (typeof rec.description === "string" ? rec.description : "") ??
+          extractLinksText(rec.subtitleLinks);
         if (typeof desc === "string" && desc.trim()) {
           description = desc.trim();
         }
@@ -286,15 +292,24 @@ export function extractPlaylistFromSerializedServerData(
     }
 
     if (
-      (rec.type === "playlists" || rec.type === "library-playlists") &&
+      (rec.type === "playlists" || rec.type === "library-playlists" || rec.type === "albums") &&
       rec.attributes &&
       typeof rec.attributes === "object"
     ) {
       if (!playlistName && typeof rec.attributes.name === "string") {
         playlistName = rec.attributes.name.trim();
       }
-      if (!description && typeof rec.attributes.description?.standard === "string") {
-        description = rec.attributes.description.standard.trim();
+      if (!description) {
+        const desc =
+          (typeof rec.attributes.description?.standard === "string" &&
+            rec.attributes.description.standard.trim()) ||
+          (typeof rec.attributes.editorialNotes?.standard === "string" &&
+            rec.attributes.editorialNotes.standard.trim()) ||
+          (typeof rec.attributes.editorialNotes?.short === "string" &&
+            rec.attributes.editorialNotes.short.trim()) ||
+          (typeof rec.attributes.artistName === "string" && rec.attributes.artistName.trim()) ||
+          "";
+        if (desc) description = desc;
       }
       if (!coverUrl && typeof rec.attributes.artwork?.url === "string") {
         coverUrl = formatArtworkUrl(rec.attributes.artwork.url, 400);
@@ -324,15 +339,37 @@ export function extractPlaylistFromSerializedServerData(
     }
   }
 
+  const resolvedKind: AppleMusicResourceType = ref.kind ?? "playlist";
+  let finalTracks = tracks;
+  if (resolvedKind === "song" && ref.trackId) {
+    const matched = tracks.find((t) => t.id === ref.trackId);
+    if (matched) {
+      finalTracks = [matched];
+    }
+  }
+
+  // Fallback album name on track items when album SSR track lockups omit tertiaryLinks
+  if ((resolvedKind === "album" || resolvedKind === "song") && playlistName) {
+    finalTracks = finalTracks.map((t) => (t.album ? t : { ...t, album: playlistName }));
+  }
+
+  const fallbackTitle =
+    resolvedKind === "album"
+      ? "Apple Music 专辑"
+      : resolvedKind === "song"
+        ? "Apple Music 单曲"
+        : "Apple Music 歌单";
+
   return {
     id: ref.id,
-    name: playlistName || "Apple Music 歌单",
+    name: resolvedKind === "song" && finalTracks[0] ? finalTracks[0].name : playlistName || fallbackTitle,
     description,
-    coverUrl: coverUrl || tracks[0]?.coverUrl || "",
-    songCount: tracks.length,
+    coverUrl: coverUrl || finalTracks[0]?.coverUrl || "",
+    songCount: finalTracks.length,
     storefront: ref.storefront,
     scope: ref.scope,
-    tracks,
+    ...(ref.kind ? { kind: resolvedKind } : {}),
+    tracks: finalTracks,
   };
 }
 
@@ -680,8 +717,137 @@ export class AppleMusicPlaylistParser {
     };
   }
 
+  private async fetchAlbumViaAmpApi(
+    ref: AppleMusicResourceRef,
+    cfg: AppleMusicConfig,
+  ): Promise<AppleMusicPlaylistData> {
+    const baseResource = `${AMP_API_BASE}/v1/catalog/${ref.storefront}/albums/${encodeURIComponent(ref.id)}`;
+    const metaRes = await this.ampGet<any>(`${baseResource}?l=zh-Hans-CN`, {
+      storefront: ref.storefront,
+      proxyUrl: cfg.proxyUrl,
+    });
+
+    const albumObj = Array.isArray(metaRes?.data) ? metaRes.data[0] : null;
+    if (!albumObj) {
+      throw new AppleMusicParseError("NOT_FOUND", 404, "未找到该 Apple Music 专辑");
+    }
+
+    const attrs = albumObj.attributes ?? {};
+    const albumName =
+      typeof attrs.name === "string" && attrs.name.trim()
+        ? attrs.name.trim()
+        : "Apple Music 专辑";
+    const artistName =
+      typeof attrs.artistName === "string" ? attrs.artistName.trim() : "";
+    const editorialDesc =
+      typeof attrs.editorialNotes?.standard === "string"
+        ? attrs.editorialNotes.standard.trim()
+        : typeof attrs.editorialNotes?.short === "string"
+          ? attrs.editorialNotes.short.trim()
+          : "";
+    const description = editorialDesc || artistName;
+    const coverUrl =
+      typeof attrs.artwork?.url === "string" ? formatArtworkUrl(attrs.artwork.url, 400) : "";
+
+    const tracks: AppleMusicTrack[] = [];
+    const seenIds = new Set<string>();
+    const appendItems = (items: unknown) => {
+      if (!Array.isArray(items)) return;
+      for (const item of items) {
+        if (tracks.length >= MAX_PLAYLIST_TRACKS) break;
+        const mapped = mapAmpTrack(item, tracks.length);
+        if (!mapped) continue;
+        const enriched: AppleMusicTrack = {
+          ...mapped,
+          album: mapped.album || albumName,
+          coverUrl: mapped.coverUrl || coverUrl,
+        };
+        const dedupKey = `${enriched.id}::${enriched.name}::${enriched.artist}`;
+        if (seenIds.has(dedupKey)) continue;
+        seenIds.add(dedupKey);
+        tracks.push(enriched);
+      }
+    };
+
+    const initialTracksRel = albumObj.relationships?.tracks;
+    let nextUrl: string | null = null;
+    if (Array.isArray(initialTracksRel?.data) && initialTracksRel.data.length > 0) {
+      appendItems(initialTracksRel.data);
+      nextUrl =
+        typeof initialTracksRel.next === "string" && initialTracksRel.next
+          ? ensureLocaleParam(initialTracksRel.next)
+          : null;
+    } else {
+      nextUrl = `${baseResource}/tracks?limit=100&offset=0&l=zh-Hans-CN`;
+    }
+
+    let pages = 0;
+    while (nextUrl && tracks.length < MAX_PLAYLIST_TRACKS && pages < MAX_TRACK_PAGES) {
+      pages++;
+      const pageRes = await this.ampGet<any>(nextUrl, {
+        storefront: ref.storefront,
+        proxyUrl: cfg.proxyUrl,
+      });
+      appendItems(pageRes?.data);
+      nextUrl =
+        typeof pageRes?.next === "string" && pageRes.next
+          ? ensureLocaleParam(pageRes.next)
+          : null;
+    }
+
+    // If the link targets a specific track via `?i=<trackId>`, pick that exact song.
+    if (ref.kind === "song" && ref.trackId) {
+      let target = tracks.find((t) => t.id === ref.trackId);
+      if (!target) {
+        try {
+          const songRes = await this.ampGet<any>(
+            `${AMP_API_BASE}/v1/catalog/${ref.storefront}/songs/${encodeURIComponent(ref.trackId)}?l=zh-Hans-CN`,
+            { storefront: ref.storefront, proxyUrl: cfg.proxyUrl },
+          );
+          const songObj = Array.isArray(songRes?.data) ? songRes.data[0] : null;
+          const mappedSong = songObj ? mapAmpTrack(songObj, 0) : null;
+          if (mappedSong) {
+            target = {
+              ...mappedSong,
+              album: mappedSong.album || albumName,
+              coverUrl: mappedSong.coverUrl || coverUrl,
+            };
+          }
+        } catch {
+          // ignore song fallback error and report not found below
+        }
+      }
+      if (!target) {
+        throw new AppleMusicParseError("NOT_FOUND", 404, "未找到该 Apple Music 单曲");
+      }
+      return {
+        id: target.id,
+        name: target.name,
+        description: target.artist || artistName,
+        coverUrl: target.coverUrl || coverUrl,
+        songCount: 1,
+        storefront: ref.storefront,
+        scope: "catalog",
+        kind: "song",
+        tracks: [target],
+      };
+    }
+
+    return {
+      id: ref.id,
+      name: albumName,
+      description,
+      coverUrl: coverUrl || tracks[0]?.coverUrl || "",
+      songCount: tracks.length,
+      storefront: ref.storefront,
+      scope: "catalog",
+      kind: "album",
+      tracks,
+    };
+  }
+
   private async fetchViaSsrHtml(
-    ref: AppleMusicPlaylistRef,
+    ref: AppleMusicPlaylistRef & { kind?: AppleMusicResourceType; trackId?: string },
     cfg: AppleMusicConfig,
   ): Promise<AppleMusicPlaylistData> {
     try {
@@ -713,6 +879,68 @@ export class AppleMusicPlaylistParser {
         502,
         `Apple Music 歌单网页降级解析失败：${(err as Error).message}`,
       );
+    }
+  }
+
+  /** Parse an Apple Music playlist, album, or album-track (`?i=`) URL. */
+  async parseUrl(rawUrl: string): Promise<AppleMusicPlaylistData> {
+    const ref = parseAppleMusicUrl(rawUrl);
+    if (!ref) {
+      throw new AppleMusicParseError(
+        "INVALID_URL",
+        400,
+        "无法识别 Apple Music 链接（请粘贴 music.apple.com 歌单或专辑链接）",
+      );
+    }
+
+    if (ref.kind === "playlist") {
+      return this.parsePlaylist(rawUrl);
+    }
+
+    const cfg = this.getConfig();
+    try {
+      return await this.fetchAlbumViaAmpApi(ref, cfg);
+    } catch (err) {
+      if (err instanceof AppleMusicParseError && err.code === "NOT_FOUND") {
+        throw new AppleMusicParseError(
+          "NOT_FOUND",
+          404,
+          ref.kind === "song"
+            ? "未找到该 Apple Music 单曲，请确认链接有效"
+            : "未找到该 Apple Music 专辑，请确认链接有效",
+        );
+      }
+
+      if (isNetworkLikeError(err)) {
+        throw new AppleMusicParseError(
+          "NETWORK_ERROR",
+          502,
+          formatReadableNetworkError(err, cfg.proxyUrl),
+        );
+      }
+
+      if (err instanceof AppleMusicParseError && err.code === "NETWORK_ERROR") {
+        throw err;
+      }
+
+      this.logger?.warn(
+        {
+          albumId: ref.id,
+          trackId: ref.trackId,
+          storefront: ref.storefront,
+          reason: (err as Error).message,
+        },
+        "Apple Music album amp-api failed; falling back to SSR serialized-server-data",
+      );
+
+      try {
+        return await this.fetchViaSsrHtml(ref, cfg);
+      } catch (ssrErr) {
+        if (ssrErr instanceof AppleMusicParseError && ssrErr.code === "NETWORK_ERROR") {
+          throw ssrErr;
+        }
+        throw err instanceof AppleMusicParseError ? err : ssrErr;
+      }
     }
   }
 

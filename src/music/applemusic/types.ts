@@ -2,12 +2,19 @@ import type { Song } from "../provider.js";
 import type { AppleMusicMatchPlatform } from "../../data/config.js";
 
 export type AppleMusicPlaylistScope = "catalog" | "library";
+export type AppleMusicResourceType = "playlist" | "album" | "song";
 
 export interface AppleMusicPlaylistRef {
   id: string;
   storefront: string;
   scope: AppleMusicPlaylistScope;
   url: string;
+}
+
+export interface AppleMusicResourceRef extends AppleMusicPlaylistRef {
+  kind: AppleMusicResourceType;
+  /** Present when an album share link carries `?i=<trackId>` pointing to a single song. */
+  trackId?: string;
 }
 
 export interface AppleMusicTrack {
@@ -29,6 +36,7 @@ export interface AppleMusicPlaylistData {
   songCount: number;
   storefront: string;
   scope: AppleMusicPlaylistScope;
+  kind?: AppleMusicResourceType;
   tracks: AppleMusicTrack[];
 }
 
@@ -159,6 +167,87 @@ export function parseAppleMusicPlaylistUrl(raw: string): AppleMusicPlaylistRef |
       storefront,
       scope: "catalog",
       url: `https://${host}/${storefront}/playlist/${encodeURIComponent(id)}`,
+    };
+  }
+
+  return null;
+}
+
+/**
+ * Extract an Apple Music playlist, album, or album-track (`?i=<id>`) reference
+ * from a raw URL, TeamSpeak BBCode link, or mobile share copy.
+ *
+ * Supported forms:
+ * - Public catalog playlists:
+ *   https://music.apple.com/{storefront}/playlist/{slug?}/{pl.xxx}
+ * - Private library playlists:
+ *   https://music.apple.com/(?:{storefront}/)?library/playlist/{p.xxx}
+ * - Public catalog albums (and `?i=<trackId>` single-track share links):
+ *   https://music.apple.com/{storefront}/album/{slug?}/{digits}(?ls|?i={digits})
+ */
+export function parseAppleMusicUrl(raw: string): AppleMusicResourceRef | null {
+  const playlistRef = parseAppleMusicPlaylistUrl(raw);
+  if (playlistRef) {
+    return {
+      ...playlistRef,
+      kind: "playlist",
+    };
+  }
+
+  const cleaned = stripUrlBBCode(raw ?? "").trim();
+  if (!cleaned) return null;
+
+  const urlMatch = /https?:\/\/(?:(?:beta|classical)\.)?music\.apple\.com\/[^\s<>"'\]]+/i.exec(
+    cleaned,
+  );
+  if (!urlMatch) return null;
+
+  const candidateUrl = urlMatch[0].replace(/[.,;!?)\]}>》】）"'`。，！？；：]+$/u, "");
+
+  let parsed: URL;
+  try {
+    parsed = new URL(candidateUrl);
+  } catch {
+    return null;
+  }
+
+  if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return null;
+  const host = parsed.hostname.toLowerCase();
+  if (!ALLOWED_APPLE_MUSIC_HOSTS.has(host)) return null;
+
+  const segments = parsed.pathname
+    .split("/")
+    .map((s) => {
+      try {
+        return decodeURIComponent(s).trim();
+      } catch {
+        return s.trim();
+      }
+    })
+    .filter(Boolean);
+
+  // Public catalog album (or song link inside album via ?i=<trackId>):
+  //   /{storefront}/album/{digits}
+  //   /{storefront}/album/{slug}/{digits}
+  if (
+    segments.length >= 3 &&
+    /^[a-z]{2}$/i.test(segments[0]) &&
+    segments[1].toLowerCase() === "album"
+  ) {
+    const storefront = segments[0].toLowerCase();
+    const id = segments.length >= 4 ? segments[3] : segments[2];
+    if (!/^\d+$/.test(id)) return null;
+
+    const rawTrackId = parsed.searchParams.get("i")?.trim() ?? "";
+    const trackId = /^\d+$/.test(rawTrackId) ? rawTrackId : undefined;
+    const baseUrl = `https://${host}/${storefront}/album/${id}`;
+    return {
+      id,
+      storefront,
+      scope: "catalog",
+      kind: trackId ? "song" : "album",
+      ...(trackId ? { trackId } : {}),
+      url: trackId ? `${baseUrl}?i=${trackId}` : baseUrl,
     };
   }
 

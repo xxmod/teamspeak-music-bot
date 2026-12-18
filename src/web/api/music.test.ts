@@ -1360,6 +1360,17 @@ describe("music router POST /playlist/parse-url", () => {
         scope: "catalog",
         tracks: [{ id: "1", name: "七里香", artist: "周杰伦", album: "七里香", duration: 299, coverUrl: "" }],
       }),
+      parseUrl: vi.fn().mockResolvedValue({
+        id: "1676735354",
+        name: "醜奴兒",
+        description: "草東沒有派對",
+        coverUrl: "",
+        songCount: 1,
+        storefront: "cn",
+        scope: "catalog",
+        kind: "album",
+        tracks: [{ id: "1676735355", name: "大風吹", artist: "草東沒有派對", album: "醜奴兒", duration: 235, coverUrl: "" }],
+      }),
     } as any;
 
     const router = createMusicRouter(
@@ -1432,7 +1443,18 @@ describe("music router POST /playlist/parse-url", () => {
       .send({ url: "https://music.apple.com/cn/playlist/test/pl.u-123" });
     expect(amRes.status).toBe(200);
     expect(amRes.body.kind).toBe("applemusic");
+    expect(amRes.body.resourceType).toBe("playlist");
     expect(amRes.body.playlist.name).toBe("AM 歌单");
+
+    // Apple Music album (?ls)
+    const amAlbumRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls" });
+    expect(amAlbumRes.status).toBe(200);
+    expect(amAlbumRes.body.kind).toBe("applemusic");
+    expect(amAlbumRes.body.resourceType).toBe("album");
+    expect(amAlbumRes.body.playlist.name).toBe("醜奴兒");
+    expect(amAlbumRes.body.playlist.tracks).toHaveLength(1);
 
     // Unrecognized link -> 400
     const badRes = await request(app)

@@ -119,7 +119,9 @@
           <CoverArt :url="appleMusicPlaylist.coverUrl" :size="120" :radius="12" :show-shadow="true" />
           <div class="am-meta">
             <div class="am-title-row">
-              <span class="am-pill">Apple Music 歌单</span>
+              <span class="am-pill">
+                Apple Music {{ appleMusicPlaylist.resourceType === 'album' ? '专辑' : appleMusicPlaylist.resourceType === 'song' ? '单曲' : '歌单' }}
+              </span>
               <span v-if="appleMusicPlaylist.scope === 'library'" class="am-pill am-pill-private">资料库</span>
               <button class="am-close-btn" @click="closePlaylistLinkPanel" title="关闭面板">
                 <Icon icon="mdi:close" />
@@ -136,7 +138,13 @@
                 @click="importApplePlaylist('replace')"
               >
                 <Icon :icon="appleMusicImportingMode === 'replace' ? 'mdi:loading' : 'mdi:play'" :class="{ spin: appleMusicImportingMode === 'replace' }" />
-                {{ appleMusicImportingMode === 'replace' ? '匹配开播中...' : '播放全部（自动匹配）' }}
+                {{
+                  appleMusicImportingMode === 'replace'
+                    ? '匹配开播中...'
+                    : appleMusicPlaylist.resourceType === 'song'
+                      ? '匹配并播放'
+                      : '播放全部（自动匹配）'
+                }}
               </button>
               <button
                 v-if="canPlayAppleCollection"
@@ -145,13 +153,21 @@
                 @click="importApplePlaylist('append')"
               >
                 <Icon :icon="appleMusicImportingMode === 'append' ? 'mdi:loading' : 'mdi:playlist-plus'" :class="{ spin: appleMusicImportingMode === 'append' }" />
-                {{ appleMusicImportingMode === 'append' ? '追加匹配中...' : '追加全部到队列' }}
+                {{
+                  appleMusicImportingMode === 'append'
+                    ? '追加匹配中...'
+                    : appleMusicPlaylist.resourceType === 'song'
+                      ? '加入队列'
+                      : '追加全部到队列'
+                }}
               </button>
             </div>
           </div>
         </div>
 
-        <div v-if="appleMusicPlaylist.tracks.length === 0" class="am-empty">该歌单暂无曲目</div>
+        <div v-if="appleMusicPlaylist.tracks.length === 0" class="am-empty">
+          {{ appleMusicPlaylist.resourceType === 'album' ? '该专辑暂无曲目' : appleMusicPlaylist.resourceType === 'song' ? '未找到该曲目' : '该歌单暂无曲目' }}
+        </div>
         <div v-else class="am-track-list">
           <div
             v-for="(track, idx) in appleMusicPlaylist.tracks"
@@ -679,6 +695,7 @@ interface AppleMusicPlaylistPreview {
   songCount: number;
   storefront: string;
   scope: 'catalog' | 'library';
+  resourceType?: 'playlist' | 'album' | 'song';
   tracks: AppleMusicTrackItem[];
 }
 
@@ -744,6 +761,11 @@ function detectPlaylistLink(input: string): { platform: DetectedPlaylistPlatform
   if (!q) return null;
   if (/https?:\/\/(?:(?:beta|classical)\.)?music\.apple\.com\/(?:[a-z]{2}\/(?:playlist|library\/playlist)|library\/playlist)\//i.test(q)) {
     return { platform: 'applemusic', resourceLabel: '歌单' };
+  }
+  const amAlbumMatch = /https?:\/\/(?:(?:beta|classical)\.)?music\.apple\.com\/[a-z]{2}\/album\/(?:[^/\s?#]+\/)?\d+(?:\?([^#\s[\]]*))?/i.exec(q);
+  if (amAlbumMatch) {
+    const hasTrackId = /(?:^|&)i=\d+(?:&|$)/.test(amAlbumMatch[1] ?? '');
+    return { platform: 'applemusic', resourceLabel: hasTrackId ? '单曲' : '专辑' };
   }
   const spUrlMatch = /https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?(?:user\/[^/\s]+\/)?(playlist|album|track)\/[0-9A-Za-z]{16,32}/i.exec(q);
   if (spUrlMatch) {
@@ -849,7 +871,10 @@ async function parsePlaylistLink(rawUrl: string) {
   try {
     const res = await axios.post('/api/music/playlist/parse-url', { url: rawUrl });
     if (res.data?.kind === 'applemusic' && res.data?.playlist) {
-      appleMusicPlaylist.value = res.data.playlist;
+      appleMusicPlaylist.value = {
+        ...res.data.playlist,
+        resourceType: res.data.resourceType || res.data.playlist.resourceType || 'playlist',
+      };
     } else if (res.data?.kind === 'spotify' && res.data?.playlist) {
       spotifyLinkData.value = {
         ...res.data.playlist,
@@ -981,19 +1006,24 @@ async function importApplePlaylist(mode: 'replace' | 'append') {
   }
   appleMusicImporting.value = true;
   appleMusicImportingMode.value = mode;
-  store.notify(mode === 'replace' ? '正在匹配并播放 Apple Music 歌单...' : '正在匹配并追加 Apple Music 歌单...', 'info');
+  const amLabel = appleMusicPlaylist.value?.resourceType === 'album'
+    ? 'Apple Music 专辑'
+    : appleMusicPlaylist.value?.resourceType === 'song'
+      ? 'Apple Music 单曲'
+      : 'Apple Music 歌单';
+  store.notify(mode === 'replace' ? `正在匹配并播放 ${amLabel}...` : `正在匹配并追加 ${amLabel}...`, 'info');
   try {
     const res = await axios.post(`/api/player/${botId}/applemusic/play-playlist`, {
       url: appleMusicUrl.value,
       mode,
     });
     const ok = res.data?.ok !== false;
-    store.notify(res.data?.message || (ok ? '已开始导入 Apple Music 歌单' : '导入失败'), ok ? 'success' : 'error');
+    store.notify(res.data?.message || (ok ? `已开始导入 ${amLabel}` : '导入失败'), ok ? 'success' : 'error');
     if (ok) {
       store.fetchQueue();
     }
   } catch (err: any) {
-    store.notify(err?.response?.data?.error || '导入 Apple Music 歌单失败', 'error');
+    store.notify(err?.response?.data?.error || `导入 ${amLabel} 失败`, 'error');
   } finally {
     appleMusicImporting.value = false;
     appleMusicImportingMode.value = null;

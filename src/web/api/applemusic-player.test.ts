@@ -70,6 +70,21 @@ describe("player router Apple Music routes", () => {
       "u1",
     );
 
+    const albumOk = await request(app)
+      .post("/api/player/bot-1/applemusic/play-playlist")
+      .send({
+        url: "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls",
+        mode: "replace",
+      });
+    expect(albumOk.status).toBe(200);
+    expect(albumOk.body.ok).toBe(true);
+    expect(bot.importAppleMusicPlaylist).toHaveBeenCalledWith(
+      "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls",
+      "replace",
+      "admin",
+      "u1",
+    );
+
     const deniedGuest = {
       id: "g1",
       username: "guest",

@@ -1,7 +1,10 @@
 import axios from "axios";
 export {
   parseAppleMusicPlaylistUrl,
+  parseAppleMusicUrl,
   type AppleMusicPlaylistRef,
+  type AppleMusicResourceRef,
+  type AppleMusicResourceType,
 } from "../music/applemusic/types.js";
 export {
   parseSpotifyUrl,

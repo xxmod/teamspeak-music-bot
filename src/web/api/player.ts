@@ -12,7 +12,7 @@ import { requireBotAccess } from "../middleware/requirePermission.js";
 import { authorize } from "../middleware/authorize.js";
 import {
   AppleMusicParseError,
-  parseAppleMusicPlaylistUrl,
+  parseAppleMusicUrl,
   type AppleMusicPlaylistService,
   type AppleMusicTrack,
 } from "../../music/applemusic/index.js";
@@ -786,8 +786,8 @@ export function createPlayerRouter(
       try {
         const bot = (req as any).bot;
         const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
-        if (!rawUrl || !parseAppleMusicPlaylistUrl(rawUrl)) {
-          res.status(400).json({ error: "请提供有效的 Apple Music 歌单链接" });
+        if (!rawUrl || !parseAppleMusicUrl(rawUrl)) {
+          res.status(400).json({ error: "请提供有效的 Apple Music 歌单、专辑或单曲链接" });
           return;
         }
         const mode: "replace" | "append" = req.body?.mode === "append" ? "append" : "replace";

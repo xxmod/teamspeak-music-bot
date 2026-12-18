@@ -1,5 +1,5 @@
 import { describe, it, expect } from "vitest";
-import { formatArtworkUrl, parseAppleMusicPlaylistUrl } from "./types.js";
+import { formatArtworkUrl, parseAppleMusicPlaylistUrl, parseAppleMusicUrl } from "./types.js";
 
 describe("parseAppleMusicPlaylistUrl", () => {
   it("parses public user-shared playlist URL with slug (pl.u-)", () => {
@@ -103,5 +103,60 @@ describe("formatArtworkUrl", () => {
       formatArtworkUrl("https://is1-ssl.mzstatic.com/image/thumb/img/{w}x{h}bb.jpg"),
     ).toBe("https://is1-ssl.mzstatic.com/image/thumb/img/400x400bb.jpg");
     expect(formatArtworkUrl("")).toBe("");
+  });
+});
+
+describe("parseAppleMusicUrl", () => {
+  it("parses Apple Music album URL with ?ls query param and percent-encoded slug", () => {
+    const ref = parseAppleMusicUrl(
+      "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls",
+    );
+    expect(ref).toEqual({
+      id: "1676735354",
+      storefront: "cn",
+      scope: "catalog",
+      kind: "album",
+      url: "https://music.apple.com/cn/album/1676735354",
+    });
+  });
+
+  it("parses album URL without slug and BBCode / share text", () => {
+    const bare = parseAppleMusicUrl("https://music.apple.com/us/album/1676735354");
+    expect(bare).toEqual({
+      id: "1676735354",
+      storefront: "us",
+      scope: "catalog",
+      kind: "album",
+      url: "https://music.apple.com/us/album/1676735354",
+    });
+
+    const bb = parseAppleMusicUrl(
+      "[URL]https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?ls[/URL]",
+    );
+    expect(bb?.kind).toBe("album");
+    expect(bb?.id).toBe("1676735354");
+  });
+
+  it("parses album track link with ?i=<trackId> as song", () => {
+    const song = parseAppleMusicUrl(
+      "https://music.apple.com/cn/album/%E9%86%9C%E5%A5%B4%E5%85%92/1676735354?i=1676735355",
+    );
+    expect(song).toEqual({
+      id: "1676735354",
+      storefront: "cn",
+      scope: "catalog",
+      kind: "song",
+      trackId: "1676735355",
+      url: "https://music.apple.com/cn/album/1676735354?i=1676735355",
+    });
+  });
+
+  it("still parses playlists with kind='playlist' and rejects artist/unrelated URLs", () => {
+    const pl = parseAppleMusicUrl("https://music.apple.com/cn/playlist/test/pl.u-abc");
+    expect(pl?.kind).toBe("playlist");
+    expect(pl?.id).toBe("pl.u-abc");
+
+    expect(parseAppleMusicUrl("https://music.apple.com/cn/artist/jay-chou/300117743")).toBeNull();
+    expect(parseAppleMusicUrl("https://music.apple.com/cn/album/not-digits")).toBeNull();
   });
 });

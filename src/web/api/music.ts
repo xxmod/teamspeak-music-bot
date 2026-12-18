@@ -21,6 +21,7 @@ import { authorize } from "../middleware/authorize.js";
 import {
   AppleMusicParseError,
   parseAppleMusicPlaylistUrl,
+  parseAppleMusicUrl,
   type AppleMusicPlaylistService,
 } from "../../music/applemusic/index.js";
 import {
@@ -1096,17 +1097,23 @@ export function createMusicRouter(
       return;
     }
 
-    // 1) Apple Music playlist URL
-    if (parseAppleMusicPlaylistUrl(rawUrl)) {
+    // 1) Apple Music playlist / album / track URL
+    const amRef = parseAppleMusicUrl(rawUrl);
+    if (amRef) {
       if (!appleMusicService) {
-        res.status(501).json({ error: "Apple Music 歌单解析服务未配置" });
+        res.status(501).json({ error: "Apple Music 解析服务未配置" });
         return;
       }
       try {
-        const playlist = await appleMusicService.parsePlaylist(rawUrl);
+        const playlist =
+          amRef.kind !== "playlist" && typeof appleMusicService.parseUrl === "function"
+            ? await appleMusicService.parseUrl(rawUrl)
+            : await appleMusicService.parsePlaylist(rawUrl);
+        const resourceType = playlist.kind ?? amRef.kind ?? "playlist";
         res.json({
           kind: "applemusic",
           url: rawUrl,
+          resourceType,
           playlist: {
             id: playlist.id,
             name: playlist.name,
@@ -1115,6 +1122,7 @@ export function createMusicRouter(
             songCount: playlist.songCount,
             storefront: playlist.storefront,
             scope: playlist.scope,
+            resourceType,
             tracks: playlist.tracks,
           },
         });
@@ -1124,7 +1132,7 @@ export function createMusicRouter(
           res.status(err.statusCode).json({ error: err.message, code: err.code });
           return;
         }
-        logger.error({ err }, "Apple Music playlist parse failed");
+        logger.error({ err }, "Apple Music URL parse failed");
         res.status(502).json({ error: (err as Error).message });
         return;
       }

@@ -52,6 +52,10 @@ export class AppleMusicPlaylistService {
     return this.parser.parsePlaylist(url);
   }
 
+  parseUrl(url: string): Promise<AppleMusicPlaylistData> {
+    return this.parser.parseUrl(url);
+  }
+
   matchTrack(
     track: AppleMusicTrack,
     options?: { verifyPlayable?: boolean },

@@ -22,6 +22,7 @@ import {
   parseSelectionIndex,
   parsePlaylistRef,
   parseAppleMusicPlaylistUrl,
+  parseAppleMusicUrl,
   isSpotifyInput,
   findShareShortLink,
   resolveShareLink,
@@ -1778,6 +1779,20 @@ export class BotInstance extends EventEmitter {
 
   private async cmdPlay(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return `Usage: ${this.config.commandPrefix}play <song name | #N | id <id> | URL>`;
+    if (parseAppleMusicUrl(cmd.args)) {
+      try {
+        const res = await this.importAppleMusicPlaylist(
+          cmd.args,
+          "replace",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     if (isSpotifyInput(cmd.args)) {
       try {
         const res = await this.importSpotifyResource(
@@ -1890,6 +1905,20 @@ export class BotInstance extends EventEmitter {
 
   private async cmdAdd(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return `Usage: ${this.config.commandPrefix}add <song name | #N | id <id> | URL>`;
+    if (parseAppleMusicUrl(cmd.args)) {
+      try {
+        const res = await this.importAppleMusicPlaylist(
+          cmd.args,
+          "append",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     if (isSpotifyInput(cmd.args)) {
       try {
         const res = await this.importSpotifyResource(
@@ -1930,6 +1959,30 @@ export class BotInstance extends EventEmitter {
 
   private async cmdPlayNext(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return `Usage: ${this.config.commandPrefix}playnext <song name | #N | id <id> | URL>`;
+    const amRef = parseAppleMusicUrl(cmd.args);
+    if (amRef) {
+      if (!this.appleMusicService) return "Apple Music 歌单解析服务未启用";
+      try {
+        const parsed =
+          amRef.kind !== "playlist" && typeof this.appleMusicService.parseUrl === "function"
+            ? await this.appleMusicService.parseUrl(cmd.args)
+            : await this.appleMusicService.parsePlaylist(cmd.args);
+        const kind = parsed.kind ?? amRef.kind;
+        if (kind !== "song") {
+          return `Apple Music ${kind === "album" ? "专辑" : "歌单"}请使用 ${this.config.commandPrefix}playlist、${this.config.commandPrefix}album 或 ${this.config.commandPrefix}add 导入`;
+        }
+        if (parsed.tracks.length === 0) return "未能在该 Apple Music 链接中解析出曲目";
+        const res = await this.matchAndPlayAppleMusicTrack(
+          parsed.tracks[0],
+          "playNext",
+          requesterName,
+          requesterId,
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     if (isSpotifyInput(cmd.args)) {
       try {
         const parsed = await this.spotifyLinkParser.parse(cmd.args);
@@ -2180,8 +2233,8 @@ export class BotInstance extends EventEmitter {
   private async cmdPlaylist(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return "Usage: !playlist <playlist name, ID or link>";
 
-    // Apple Music 歌单链接优先拦截（不新增 applemusic 平台，跨平台匹配为真实国内平台曲目）
-    if (parseAppleMusicPlaylistUrl(cmd.args)) {
+    // Apple Music 歌单/专辑/单曲链接优先拦截（不新增 applemusic 平台，跨平台匹配为真实国内平台曲目）
+    if (parseAppleMusicUrl(cmd.args) || parseAppleMusicPlaylistUrl(cmd.args)) {
       try {
         const res = await this.importAppleMusicPlaylist(
           cmd.args,
@@ -2330,9 +2383,20 @@ export class BotInstance extends EventEmitter {
       };
     }
 
-    const playlist = await this.appleMusicService.parsePlaylist(url);
+    const amRef = parseAppleMusicUrl(url);
+    const playlist =
+      amRef && amRef.kind !== "playlist" && typeof this.appleMusicService.parseUrl === "function"
+        ? await this.appleMusicService.parseUrl(url)
+        : await this.appleMusicService.parsePlaylist(url);
+    const resolvedKind = playlist.kind ?? amRef?.kind ?? "playlist";
+    const sourceLabel =
+      resolvedKind === "album"
+        ? "Apple Music 专辑"
+        : resolvedKind === "song"
+          ? "Apple Music 单曲"
+          : "Apple Music 歌单";
     return BotInstance.prototype.importCrossPlatformTracks.call(this, {
-      sourceLabel: "Apple Music 歌单",
+      sourceLabel,
       collectionName: playlist.name,
       tracks: playlist.tracks,
       mode,
@@ -3027,6 +3091,20 @@ export class BotInstance extends EventEmitter {
 
   private async cmdAlbum(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return "Usage: !album <album name or ID>";
+    if (parseAppleMusicUrl(cmd.args)) {
+      try {
+        const res = await this.importAppleMusicPlaylist(
+          cmd.args,
+          "replace",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     if (isSpotifyInput(cmd.args)) {
       try {
         const res = await this.importSpotifyResource(
