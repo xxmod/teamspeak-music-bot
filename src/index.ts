@@ -99,7 +99,7 @@ async function main() {
   const qqSession = (process.env.QQ_MUSIC_MANAGED_SESSION ?? "1") === "1" && isProviderEnabled(config, "qq")
     ? new QQManagedSession(createQqLoginClient(), qqStore, logger)
     : undefined;
-  const qqProvider = new QQMusicProvider(apiServer.getQQMusicBaseUrl(), qqSession);
+  const qqProvider = new QQMusicProvider(apiServer.getQQMusicBaseUrl(), qqSession, apiServer.assertQqMusicApiPort);
   qqProvider.setLogger(logger.child({ provider: "qq" }));
   if (!qqSession) {
     try {

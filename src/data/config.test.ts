@@ -296,6 +296,13 @@ describe("config", () => {
     expect(loaded.audioQuality).toEqual(config.audioQuality);
   });
 
+  it("retains a numeric QQ bitrate saved by an older settings API", () => {
+    const dir = makeTmpDir();
+    const path = join(dir, "config.json");
+    writeFileSync(path, JSON.stringify({ audioQuality: { qq: 128 } }));
+    expect(loadConfig(path).audioQuality.qq).toBe("128");
+  });
+
   it("coerces missing / non-string audioQuality fields to defaults", () => {
     const dir = makeTmpDir();
     const path = join(dir, "config.json");
