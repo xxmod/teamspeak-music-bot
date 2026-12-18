@@ -11,7 +11,7 @@ import { OpenProtocolManager } from "../ts-protocol/open-protocol.js";
 import { AudioPlayer } from "../audio/player.js";
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import { analyzeAudioLoudness, BACKGROUND_ANALYZE_SECONDS } from "../audio/normalizer.js";
-import type { MusicProvider, Platform, Song, SongUrlResult } from "../music/provider.js";
+import { SongUrlUnavailable, type MusicProvider, type Platform, type Song, type SongUrlResult } from "../music/provider.js";
 import {
   parseCommand,
   canRunCommand,
@@ -1222,7 +1222,35 @@ export class BotInstance extends EventEmitter {
       if (song.platform === "subsonic") {
         reportSubsonicPlay = this.subsonicProvider?.createScrobble(song.id);
       }
-      const result = await provider.getSongUrl(song.id);
+      let selectedQuality: string | undefined;
+      let result: SongUrlResult | null = null;
+      const fallbacks = typeof (provider as { getFallbackQualities?: () => string[] }).getFallbackQualities === "function"
+        ? (provider as { getFallbackQualities: () => string[] }).getFallbackQualities()
+        : [];
+      const qualities: (string | undefined)[] = [undefined, ...fallbacks];
+      let lastError: unknown;
+      for (const quality of qualities) {
+        try {
+          const candidate = quality === undefined
+            ? await provider.getSongUrl(song.id)
+            : await provider.getSongUrl(song.id, quality);
+          if (candidate?.url) {
+            selectedQuality = quality;
+            result = candidate;
+            break;
+          }
+        } catch (err) {
+          lastError = err;
+          if (err instanceof SongUrlUnavailable && (
+            err.failure.code === "upstream_request_failed" ||
+            err.failure.code === "provider_verification_required" ||
+            err.failure.code === "no_copyright"
+          )) {
+            throw err;
+          }
+        }
+      }
+      if (!result && lastError) throw lastError;
       if (!result?.url) {
         this.logger.warn({ songId: song.id, name: song.name }, "No URL available, skipping");
         return false;
@@ -1352,7 +1380,7 @@ export class BotInstance extends EventEmitter {
       this.currentStream = {
         song,
         url: result.url,
-        quality: result.quality,
+        quality: result.quality ?? selectedQuality,
         isTrial: result.trialDuration !== undefined,
         scrobble: reportSubsonicPlay && {
           report: reportSubsonicPlay,
@@ -1514,19 +1542,15 @@ export class BotInstance extends EventEmitter {
     });
   }
 
-  /** Platforms whose CDN stream can die mid-file on long content (#89, #161). */
-  private static readonly RESUMABLE_PLATFORMS: ReadonlySet<Platform> = new Set(["bilibili", "subsonic"]);
+  private static readonly RESUMABLE_PLATFORMS: ReadonlySet<Platform> = new Set(["bilibili", "netease", "qq", "kugou", "subsonic"]);
   /** A track that ends within this many seconds of its duration ended normally. */
   private static readonly STREAM_END_TOLERANCE_S = 30;
   private static readonly MAX_STREAM_RESUMES = 3;
   private static readonly MAX_STREAM_URL_LOOKUPS = 3;
 
   /**
-   * Called when the player reports a track end. If a B站 stream ended long
-   * before its known duration, the CDN dropped it (#161): fetch a fresh URL
-   * and continue from where it stopped instead of skipping the rest of a
-   * 2-3 hour video. Gives up after MAX_STREAM_RESUMES attempts that make no
-   * real progress, so a truly broken stream still advances the queue.
+   * Renew an interrupted finite CDN stream and seek to the audio clock at EOF.
+   * The existing recovery budget bounds restarts that make no progress.
    *
    * Returns true when it handled the end (resumed, or a newer track has
    * already taken over), false when the caller should advance the queue.
@@ -1539,15 +1563,21 @@ export class BotInstance extends EventEmitter {
     const bilibili = song.platform === "bilibili";
     const subsonic = song.platform === "subsonic";
     if (subsonic && !isProviderEnabled(this.config, song.platform)) return false;
+    const source = song.url ? URL.parse(song.url) : null;
     const playback = this.currentStream?.song === song &&
       (subsonic || this.currentStream.url === song.url)
       ? this.currentStream : undefined;
     const duration = this.effectiveDuration ?? song.duration;
-    const position = bilibili ? Math.floor(this.player.getElapsed()) : this.player.getElapsed();
+    const elapsed = this.player.getElapsed();
+    const position = bilibili ? Math.floor(elapsed) : elapsed;
     const endedSession = this.player.getPlaybackSessionId();
-    if (!(duration > 0) || duration - position <= BotInstance.STREAM_END_TOLERANCE_S) {
+    if (!Number.isFinite(duration) || duration <= 0 || !Number.isFinite(position) || position < 0 ||
+        duration - position <= BotInstance.STREAM_END_TOLERANCE_S) {
       return false;
     }
+    // Music previews can start at a different offset than the full song.
+    if (!bilibili && !subsonic && (playback?.isTrial || position <= 0 ||
+        (source?.protocol !== "http:" && source?.protocol !== "https:"))) return false;
     if (this.player.getState() !== "idle") return true;
     const generation = this.lifecycleGeneration;
 
@@ -1575,11 +1605,11 @@ export class BotInstance extends EventEmitter {
       return false;
     }
     state.position = position;
-    const failedHost = song.url ? URL.parse(song.url)?.hostname.replace(/\.$/, "") : undefined;
-    if (failedHost) state.failedHosts.add(failedHost);
+    const failedHost = source?.hostname.replace(/\.$/, "");
+    if (bilibili && failedHost) state.failedHosts.add(failedHost);
 
     this.logger.warn(
-      { songId: song.id, position, duration, attempt: state.attempts + 1 },
+      { platform: song.platform, songId: song.id, position, duration, attempt: state.attempts + 1 },
       "Stream ended before the track did — resuming with a fresh URL",
     );
     state.inFlight = true;
@@ -1600,27 +1630,45 @@ export class BotInstance extends EventEmitter {
         let result: Awaited<ReturnType<MusicProvider["getSongUrl"]>> = null;
         let reason = "no-url";
         try {
-          result = subsonic
-            ? await this.getProviderFor(song.platform).getSongUrl(song.id, playback?.quality, { refresh: true })
-            : await this.getProviderFor(song.platform).getSongUrl(song.id, undefined, { avoidHosts: state.failedHosts });
-        } catch {
+          result = await this.getProviderFor(song.platform).getSongUrl(
+            song.id, playback?.quality, bilibili ? { avoidHosts: state.failedHosts } : { refresh: true },
+          );
+        } catch (err) {
+          if (!isCurrent()) return cancelled();
+          if (err instanceof SongUrlUnavailable && (
+            err.failure.code === "upstream_request_failed" ||
+            err.failure.code === "provider_verification_required" ||
+            err.failure.code === "no_copyright"
+          )) {
+            return false;
+          }
           reason = "lookup-error";
         }
         // Skip, stop, reconnect, or a new playback session supersedes the lookup.
         if (!isCurrent()) return cancelled();
         if (result?.url) {
+          if (!bilibili && !subsonic) {
+            const stream = URL.parse(result.url);
+            if (result.trialDuration !== undefined || (stream?.protocol !== "http:" && stream?.protocol !== "https:")) {
+              this.logger.warn({ platform: song.platform, songId: song.id }, "Fresh URL cannot resume the full track");
+              return false;
+            }
+          }
           // Lookup retries do not consume the actual decoder resume budget.
           state.attempts++;
           if (!subsonic) song.url = result.url;
           if (playback) playback.url = result.url;
-          this.playResolvedStream(result, position, duration);
+          const gainDb = this.config?.audioNormalization?.enabled
+            ? (this.database?.getSongLoudness?.(song.platform, song.id)?.gainDb ?? 0)
+            : 0;
+          this.playResolvedStream(result, position, duration, gainDb);
           state.session = this.player.getPlaybackSessionId();
           if (state.pauseRequested) this.player.pause();
           this.emit("stateChange");
           return true;
         }
         this.logger.warn(
-          { platform: "bilibili", sessionId: endedSession, position, duration, lookupAttempt: lookup + 1, reason },
+          { platform: song.platform, sessionId: endedSession, position, duration, lookupAttempt: lookup + 1, reason },
           "Fresh stream URL lookup failed",
         );
       }

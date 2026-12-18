@@ -284,6 +284,20 @@ describe("NetEase playlist counts (#201)", () => {
   });
 });
 
+describe("NetEase interruption recovery cache bypass", () => {
+  it("requests a new sidecar cache key for interruption recovery", async () => {
+    const provider = new NeteaseProvider("http://x");
+    const get = vi.fn(async (_url: string, _config: unknown) => ({
+      data: { data: [{ url: "http://cdn.example/track.mp3" }] },
+    }));
+    (provider as any).api = { get };
+    await provider.getSongUrl("1");
+    await provider.getSongUrl("1", undefined, { refresh: true });
+    expect(get.mock.calls[0][1]).not.toHaveProperty("params.timestamp");
+    expect(get.mock.calls[1][1]).toMatchObject({ params: { id: "1", timestamp: expect.any(Number) } });
+  });
+});
+
 describe("mapNeteaseArtists (artist search + detail)", () => {
   it("maps cloudsearch type=100 artist entries", () => {
     const out = mapNeteaseArtists([

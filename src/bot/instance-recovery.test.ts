@@ -4,7 +4,7 @@ import { BotInstance } from "./instance.js";
 import { AudioPlayer } from "../audio/player.js";
 import { PlayQueue } from "../audio/queue.js";
 import { BiliBiliProvider } from "../music/bilibili.js";
-import type { Platform } from "../music/provider.js";
+import type { Platform, SongUrlRequestOptions } from "../music/provider.js";
 import { ManagedVoiceClientRegistry } from "./managed-voice-clients.js";
 
 function deferred<T>() {
@@ -123,6 +123,110 @@ function makeSubsonicBot(duration = 240) {
 
 beforeEach(() => vi.useFakeTimers({ toFake: ["setTimeout", "clearTimeout"] }));
 afterEach(() => { vi.clearAllTimers(); vi.useRealTimers(); });
+
+describe("finite music CDN recovery", () => {
+  it.each(["netease", "qq", "kugou"] as const)("resumes %s at the real playback position", async platform => {
+    const bot = makeMusicBot(platform);
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.player.play).toHaveBeenCalledWith("https://cdn.test/new.wav", 60.28, 240);
+    expect(bot.playNext).not.toHaveBeenCalled();
+  });
+
+  it.each([
+    ["netease", "higher"],
+    ["qq", "320"],
+  ] as const)("renews %s with its successful %s quality only for that song", async (platform, fallback) => {
+    const bot = makeMusicBot(platform);
+    const song = bot.queue.current();
+    bot.voteSkipUsers = new Set();
+    bot.database = { addPlayHistory: vi.fn() };
+    bot.profileManager.onSongChange = vi.fn(async () => {});
+    bot.provider.getFallbackQualities = () => [fallback];
+    bot.provider.getSongUrl.mockImplementation(async (id: string, quality?: string, options?: SongUrlRequestOptions) => {
+      if (id === song.id && quality !== fallback) return null;
+      return { url: options?.refresh ? "https://cdn.test/renewed.wav" : "https://cdn.test/initial.wav" };
+    });
+
+    const initial = bot.resolveAndPlay(song);
+    await vi.advanceTimersByTimeAsync(120);
+    await expect(initial).resolves.toBe(true);
+
+    bot.player.state = "idle";
+    bot.player.elapsed = 60.28;
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.provider.getSongUrl).toHaveBeenLastCalledWith(song.id, fallback, { refresh: true });
+    expect(bot.player.play).toHaveBeenLastCalledWith("https://cdn.test/renewed.wav", 60.28, 240);
+    expect(bot.provider.getSongUrl).toHaveBeenCalledTimes(3);
+
+    bot.player.state = "idle";
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.provider.getSongUrl).toHaveBeenLastCalledWith(song.id, fallback, { refresh: true });
+    expect(bot.provider.getSongUrl).toHaveBeenCalledTimes(4);
+
+    // A different queue entry may carry a cached URL, but it has no prior
+    // quality evidence even when the URL happens to match.
+    const next = { ...song, id: "another" };
+    bot.queue.add(next);
+    bot.queue.playAt(1);
+    bot.player.state = "idle";
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.provider.getSongUrl).toHaveBeenLastCalledWith(next.id, undefined, { refresh: true });
+  });
+
+  it.each(["preview", "zero progress", "infinite duration", "local URL"])("does not recover %s streams", async condition => {
+    const bot = makeMusicBot();
+    if (condition === "preview") {
+      const song = bot.queue.current();
+      bot.currentStream = { song, url: song.url, isTrial: true };
+    }
+    if (condition === "zero progress") bot.player.elapsed = 0;
+    if (condition === "infinite duration") bot.effectiveDuration = Infinity;
+    if (condition === "local URL") bot.queue.current().url = "file:///example.wav";
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.provider.getSongUrl).not.toHaveBeenCalled();
+    expect(bot.playNext).toHaveBeenCalledTimes(1);
+  });
+
+  it("does not resume a full track into a preview URL", async () => {
+    const bot = makeMusicBot("qq");
+    bot.provider.getSongUrl.mockResolvedValue({ url: "https://cdn.test/preview.wav", trialDuration: 30 });
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.provider.getSongUrl).toHaveBeenCalledTimes(1);
+    expect(bot.player.play).not.toHaveBeenCalled();
+    expect(bot.playNext).toHaveBeenCalledTimes(1);
+  });
+
+  it("advances after exhausting the resume budget at the same position", async () => {
+    const bot = makeMusicBot("qq");
+    for (let i = 0; i < 4; i++) {
+      bot.player.state = "idle";
+      bot.player.emit("trackEnd");
+      await flush();
+    }
+    expect(bot.player.play).toHaveBeenCalledTimes(3);
+    expect(bot.playNext).toHaveBeenCalledTimes(1);
+  });
+
+  it.each(["stop", "disconnect"])("does not use a fresh URL after %s", async action => {
+    const bot = makeMusicBot("kugou");
+    const lookup = deferred<{ url: string }>();
+    bot.provider.getSongUrl.mockReturnValueOnce(lookup.promise);
+    bot.player.emit("trackEnd");
+    await flush();
+    expect(bot.provider.getSongUrl).toHaveBeenCalledTimes(1);
+    cancel(bot, action);
+    lookup.resolve({ url: "https://cdn.test/stale.wav" });
+    await flush();
+    expect(bot.player.play).not.toHaveBeenCalled();
+    expect(bot.playNext).not.toHaveBeenCalled();
+  });
+});
 
 describe("Subsonic opt-in, playback security and scrobble recovery", () => {
   it("does not expose -u or allow a stale search or saved entry until explicitly enabled", async () => {

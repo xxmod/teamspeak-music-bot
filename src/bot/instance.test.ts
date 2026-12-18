@@ -1990,7 +1990,7 @@ describe("resumeInterruptedStream — long B站 streams dying mid-play (#161)", 
   });
 
   it("does nothing for other platforms or an unknown duration", async () => {
-    expect(await resumeInterruptedStream.call(makeCtx({ platform: "netease" }))).toBe(false);
+    expect(await resumeInterruptedStream.call(makeCtx({ platform: "youtube" }))).toBe(false);
     const unknown = makeCtx({ duration: 0 });
     unknown.effectiveDuration = 0;
     expect(await resumeInterruptedStream.call(unknown)).toBe(false);

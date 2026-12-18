@@ -5,6 +5,7 @@ import type {
   MusicProvider,
   Song,
   SongUrlResult,
+  SongUrlRequestOptions,
   Playlist,
   PlaylistDetail,
   LyricLine,
@@ -299,7 +300,7 @@ export class NeteaseProvider implements MusicProvider {
     return { songs, playlists, albums, artists };
   }
 
-  async getSongUrl(songId: string, quality?: string): Promise<SongUrlResult | null> {
+  async getSongUrl(songId: string, quality?: string, options?: SongUrlRequestOptions): Promise<SongUrlResult | null> {
     const level = quality ?? this.quality;
     const parsed = parseNeteaseCookie(this.cookie);
     if (!parsed.os) {
@@ -308,11 +309,13 @@ export class NeteaseProvider implements MusicProvider {
     const songUrlCookie = Object.entries(parsed)
       .map(([k, v]) => `${k}=${v}`)
       .join("; ");
+    // The embedded sidecar caches successful responses for two minutes.
+    const refreshParams = options?.refresh ? { timestamp: Date.now() } : {};
 
     let res: any;
     try {
       res = await this.api.get("/song/url/v1", {
-        params: { id: songId, level, cookie: songUrlCookie },
+        params: { id: songId, level, cookie: songUrlCookie, ...refreshParams },
       });
     } catch {
       res = await this.api.get("/song/url/v1", {
@@ -321,6 +324,7 @@ export class NeteaseProvider implements MusicProvider {
           level,
           crypto: "weapi",
           ...this.cookieParams,
+          ...refreshParams,
         },
       });
     }
