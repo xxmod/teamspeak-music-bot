@@ -1,4 +1,4 @@
-import type { MusicProvider, Song } from "../provider.js";
+import { SongUrlUnavailable, type MusicProvider, type Song } from "../provider.js";
 import {
   isProviderEnabled,
   type AppleMusicMatchPlatform,
@@ -583,8 +583,9 @@ export class CrossPlatformTrackMatcher {
    * - `verifyPlayable: true` (first track / single-track play): always verifies
    *   via `getSongUrl`, avoiding VIP trial clips across platforms.
    * - `verifyPlayable: false` (subsequent playlist tracks): skips `getSongUrl`
-   *   for non-VIP tracks (`song.vip !== true`), while still verifying `vip === true`
-   *   tracks so trial clips automatically fall through to the next platform.
+   *   only for explicitly free tracks (`song.vip === false`), while verifying
+   *   VIP or unknown-entitlement tracks (`song.vip !== false`) so unplayable
+   *   candidates automatically fall through to the next platform.
    */
   async matchTrack(
     track: AppleMusicTrack,
@@ -620,7 +621,7 @@ export class CrossPlatformTrackMatcher {
 
       for (const { song, score } of topCandidates) {
         const normalizedSong: Song = { ...song, platform };
-        const mustVerify = verifyPlayable || song.vip === true;
+        const mustVerify = verifyPlayable || song.vip !== false;
 
         if (!mustVerify) {
           const hit: TrackMatchResult = {
@@ -664,6 +665,13 @@ export class CrossPlatformTrackMatcher {
             { platform, songId: song.id, err },
             "Cross-platform getSongUrl check failed",
           );
+          if (
+            err instanceof SongUrlUnavailable &&
+            err.failure.code === "provider_verification_required"
+          ) {
+            // Stop probing further candidates on this provider to avoid worsening risk control.
+            break;
+          }
         }
       }
     }

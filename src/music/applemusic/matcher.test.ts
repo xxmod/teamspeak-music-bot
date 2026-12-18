@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from "vitest";
-import type { MusicProvider, Song, SongUrlResult } from "../provider.js";
+import { SongUrlUnavailable, type MusicProvider, type Song, type SongUrlResult } from "../provider.js";
 import { getDefaultConfig, type BotConfig } from "../../data/config.js";
 import {
   CrossPlatformTrackMatcher,
@@ -260,5 +260,67 @@ describe("CrossPlatformTrackMatcher", () => {
     const third = await matcher.matchTrack(sampleTrack, { verifyPlayable: true });
     expect(third?.platform).toBe("qq");
     expect(qq.search).toHaveBeenCalledTimes(1);
+  });
+
+  it("verifies candidates whose vip flag is undefined even when verifyPlayable is false, skipping unplayable Kugou tracks", async () => {
+    const cfg: BotConfig = getDefaultConfig();
+    const kugou = makeProvider(
+      "kugou",
+      [makeSong({ id: "k-unknown", platform: "kugou" })], // vip undefined
+      async () => {
+        throw new SongUrlUnavailable({
+          platform: "kugou",
+          songId: "k-unknown",
+          code: "unknown",
+          message: "酷狗未返回播放地址",
+        });
+      },
+    );
+    const qq = makeProvider(
+      "qq",
+      [makeSong({ id: "q-free", platform: "qq", vip: false })],
+    );
+    cfg.appleMusic.matchOrder = ["kugou", "qq", "netease"];
+
+    const matcher = new CrossPlatformTrackMatcher({
+      providers: { kugou, qq },
+      getConfig: () => cfg,
+    });
+
+    const res = await matcher.matchTrack(sampleTrack, { verifyPlayable: false });
+    expect(kugou.getSongUrl).toHaveBeenCalledWith("k-unknown");
+    expect(res?.platform).toBe("qq");
+    expect(res?.song.id).toBe("q-free");
+    expect(qq.getSongUrl).not.toHaveBeenCalled();
+  });
+
+  it("stops probing remaining candidates on a platform after provider_verification_required", async () => {
+    const cfg: BotConfig = getDefaultConfig();
+    cfg.appleMusic.matchOrder = ["kugou", "qq"];
+    const kugou = makeProvider(
+      "kugou",
+      [
+        makeSong({ id: "k1", platform: "kugou", vip: true }),
+        makeSong({ id: "k2", platform: "kugou", vip: true }),
+      ],
+      async (id) => {
+        throw new SongUrlUnavailable({
+          platform: "kugou",
+          songId: id,
+          code: "provider_verification_required",
+          message: "酷狗要求完成验证（20028）",
+        });
+      },
+    );
+    const qq = makeProvider("qq", [makeSong({ id: "q1", platform: "qq", vip: false })]);
+
+    const matcher = new CrossPlatformTrackMatcher({
+      providers: { kugou, qq },
+      getConfig: () => cfg,
+    });
+
+    const res = await matcher.matchTrack(sampleTrack, { verifyPlayable: false });
+    expect(kugou.getSongUrl).toHaveBeenCalledTimes(1);
+    expect(res?.platform).toBe("qq");
   });
 });

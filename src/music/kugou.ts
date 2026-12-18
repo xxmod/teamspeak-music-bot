@@ -246,7 +246,13 @@ interface KugouRawSong {
   sizable_cover?: string;
   album_sizable_cover?: string;
   cover?: string;
-  trans_param?: { union_cover?: string };
+  trans_param?: { union_cover?: string; pay_block_tpl?: number };
+  // Privilege / paywall metadata returned by search & list endpoints
+  privilege?: number;
+  pay_type?: number;
+  price?: number;
+  pkg_price?: number;
+  fail_process?: number;
 }
 
 /** Split a Kugou "歌手 - 歌名" filename into {artist,name} when needed. */
@@ -258,9 +264,43 @@ function splitFilename(filename: string): { name: string; artist: string } {
 
 /** Album/playlist/FM list endpoints nest fields under base/audio_info. */
 interface KugouNestedTrack extends KugouRawSong {
-  base?: { album_id?: number | string; album_audio_id?: number | string; audio_name?: string; author_name?: string; album_name?: string };
+  base?: {
+    album_id?: number | string;
+    album_audio_id?: number | string;
+    audio_name?: string;
+    author_name?: string;
+    album_name?: string;
+    privilege?: number;
+    pay_type?: number;
+    price?: number;
+    pkg_price?: number;
+    fail_process?: number;
+  };
   audio_info?: { hash?: string; duration?: number; timelength?: number };
   album_info?: { album_name?: string };
+}
+
+function detectKugouVip(raw: KugouNestedTrack): boolean | undefined {
+  const base = raw.base;
+  const privilege = raw.privilege ?? base?.privilege;
+  const payType = raw.pay_type ?? base?.pay_type;
+  const price = raw.price ?? base?.price;
+  const pkgPrice = raw.pkg_price ?? base?.pkg_price;
+  const failProcess = raw.fail_process ?? base?.fail_process;
+  const hasAny =
+    privilege !== undefined ||
+    payType !== undefined ||
+    price !== undefined ||
+    pkgPrice !== undefined ||
+    failProcess !== undefined;
+  if (!hasAny) return undefined;
+  return (
+    (Number(privilege) || 0) >= 8 ||
+    (Number(payType) || 0) > 0 ||
+    (Number(price) || 0) > 0 ||
+    (Number(pkgPrice) || 0) > 0 ||
+    (Number(failProcess) || 0) > 0
+  );
 }
 
 export function mapKugouSong(raw: KugouNestedTrack): Song {
@@ -292,6 +332,7 @@ export function mapKugouSong(raw: KugouNestedTrack): Song {
   const coverUrl = fixCover(
     firstStr(raw.sizable_cover, raw.album_sizable_cover, raw.cover, raw.trans_param?.union_cover)
   );
+  const vip = detectKugouVip(raw);
   return {
     id: makeId(hash, albumAudioId, albumId),
     name: name || "未知歌曲",
@@ -300,6 +341,7 @@ export function mapKugouSong(raw: KugouNestedTrack): Song {
     duration,
     coverUrl,
     platform: "kugou",
+    ...(vip !== undefined ? { vip } : {}),
   };
 }
 
@@ -713,11 +755,21 @@ export class KugouProvider implements MusicProvider {
         : undefined;
       return trialDuration !== undefined ? { url, trialDuration } : { url };
     }
+    const status = typeof data?.status === "number" ? data.status : undefined;
+    const errcode = typeof data?.errcode === "number" || typeof data?.errcode === "string" ? data.errcode : undefined;
+    const errorCode = typeof data?.error_code === "number" || typeof data?.error_code === "string" ? data.error_code : undefined;
+    const diagParts: string[] = [];
+    if (status !== undefined) diagParts.push(`status=${status}`);
+    if (errcode !== undefined) diagParts.push(`errcode=${errcode}`);
+    if (errorCode !== undefined && errorCode !== errcode) diagParts.push(`error_code=${errorCode}`);
+    const diagSuffix = diagParts.length > 0 ? `（${diagParts.join(", ")}）` : "";
+    const upstreamCode = errcode ?? errorCode ?? status;
     throw new SongUrlUnavailable({
       platform: this.platform,
       songId,
       code: "unknown",
-      message: "酷狗未返回播放地址",
+      message: `酷狗未返回播放地址${diagSuffix}`,
+      ...(upstreamCode !== undefined ? { upstream: { code: upstreamCode } } : {}),
     });
   }
 

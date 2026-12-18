@@ -25,6 +25,18 @@ describe("KugouProvider.getSongUrl failure diagnostics", () => {
       failure: { code: "upstream_request_failed", upstream: { httpStatus: 503 } },
     });
   });
+
+  it("includes safe status/errcode diagnostics when /v5/url returns no URL", async () => {
+    const { bot, http } = provider();
+    vi.spyOn(http, "request").mockResolvedValue({ status: 0, errcode: 30020 });
+    await expect(bot.getSongUrl(id)).rejects.toMatchObject({
+      failure: {
+        code: "unknown",
+        message: "酷狗未返回播放地址（status=0, errcode=30020）",
+        upstream: { code: 30020 },
+      },
+    });
+  });
 });
 
 describe("mapKugouSongs", () => {
@@ -85,6 +97,14 @@ describe("mapKugouSongs", () => {
     expect(song.artist).toBe("周杰伦");
     expect(song.duration).toBe(342); // ms → s
     expect(song.id).toBe("dbc0207490eb51153ef933ef5a7e98e4|32100648|966846");
+  });
+
+  it("detects vip flag only when Kugou privilege/pay fields are present", () => {
+    expect(mapKugouSong({ hash: "a", songname: "free", privilege: 0, pay_type: 0, price: 0 }).vip).toBe(false);
+    expect(mapKugouSong({ hash: "b", songname: "vip", privilege: 10 }).vip).toBe(true);
+    expect(mapKugouSong({ hash: "c", songname: "paid", pay_type: 3 }).vip).toBe(true);
+    expect(mapKugouSong({ hash: "d", songname: "price", price: 200 }).vip).toBe(true);
+    expect(mapKugouSong({ hash: "e", songname: "unknown" }).vip).toBeUndefined();
   });
 });
 
