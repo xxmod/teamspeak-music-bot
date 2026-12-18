@@ -1771,7 +1771,9 @@ describe("BotInstance.startFm and FM mode error resilience", () => {
       fmRequesterName: undefined,
       fmCookieOverride: undefined,
       player: {
+        getState: vi.fn(() => "idle"),
         stop: vi.fn(),
+        stopWithFade: vi.fn(),
         resetFailures: vi.fn(),
       },
       profileManager: {
@@ -1974,7 +1976,7 @@ describe("resumeInterruptedStream — long B站 streams dying mid-play (#161)", 
   it("re-resolves the URL and resumes at the current position when a B站 stream ends early", async () => {
     const ctx = makeCtx({ elapsed: 1000, duration: 10_000 });
     expect(await resumeInterruptedStream.call(ctx)).toBe(true);
-    expect(ctx.provider.getSongUrl).toHaveBeenCalledWith("BV1abc");
+    expect(ctx.provider.getSongUrl).toHaveBeenCalledWith("BV1abc", undefined, { avoidHosts: expect.any(Set) });
     expect(ctx.player.play).toHaveBeenCalledWith("https://fresh.test/a.m4s", 1000, 10_000);
     expect(ctx.song.url).toBe("https://fresh.test/a.m4s");
   });
@@ -2477,6 +2479,9 @@ describe("BotInstance Apple Music playlist import & background cancellation", ()
       player: {
         getState: vi.fn(() => playerState),
         stop: vi.fn(() => {
+          playerState = "idle";
+        }),
+        stopWithFade: vi.fn(() => {
           playerState = "idle";
         }),
         resetFailures: vi.fn(),
