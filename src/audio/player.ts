@@ -121,13 +121,11 @@ export function buildFfmpegArgs(url: string, seekSeconds: number, gainDb = 0): s
   }
 
   if (isHttp) {
+    args.push("-reconnect", "1");
+    // Only Bilibili's long CDN streams need recovery on premature EOF (#89).
+    // Reconnecting on normal EOF replays finite files on non-Range servers.
+    if (isBilibili) args.push("-reconnect_at_eof", "1");
     args.push(
-      "-reconnect", "1",
-      // Long B站 streams sit on a CDN whose session/token can close the
-      // connection mid-file (premature EOF). Without this, FFmpeg treats that
-      // EOF as end-of-input and stops ~partway through (see #89); with it, it
-      // re-issues a Range request from the current offset to finish the stream.
-      "-reconnect_at_eof", "1",
       "-reconnect_streamed", "1",
       "-reconnect_delay_max", "30",
       "-reconnect_on_network_error", "1",
