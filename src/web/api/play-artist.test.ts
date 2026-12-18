@@ -29,7 +29,7 @@ it("rejects disabled Subsonic before dispatching commands, resolving or mutating
   app.use(express.json());
   app.use((req, _res, next) => { (req as any).user = { role: "admin" }; next(); });
   app.use("/api/player", createPlayerRouter({ getBot: () => bot } as any, { error: vi.fn() } as any,
-    undefined, undefined, undefined, undefined, { enabledProviders: ["netease"] }));
+    undefined, undefined, undefined, undefined, undefined, { enabledProviders: ["netease"] }));
   const platform = "subsonic";
   const body = { platform, query: "music", playlistId: "1", albumId: "2", artistId: "3", song: { ...song("4"), platform } };
   for (const route of ["play", "add", "fm", "playlist", "play-playlist", "play-album", "play-artist",

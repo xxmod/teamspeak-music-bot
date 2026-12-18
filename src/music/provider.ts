@@ -128,6 +128,26 @@ export interface AuthStatus {
 export interface SongUrlRequestOptions {
   /** CDN hosts that already failed around this playback position (where supported). */
   avoidHosts?: ReadonlySet<string>;
+  /** Bypass cached URLs when renewing an interrupted stream. */
+  refresh?: boolean;
+}
+
+export interface SongUrlFailureDetails {
+  platform: Platform;
+  songId: string;
+  code: string;
+  message: string;
+  upstream?: unknown;
+}
+
+export class SongUrlUnavailable extends Error {
+  readonly failure: SongUrlFailureDetails;
+
+  constructor(failure: SongUrlFailureDetails) {
+    super(failure.message);
+    this.name = "SongUrlUnavailable";
+    this.failure = failure;
+  }
 }
 
 export interface MusicProvider {

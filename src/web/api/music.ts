@@ -596,20 +596,20 @@ export function createMusicRouter(
   });
 
   router.get("/subsonic/latest-albums", async (req, res) => {
-    if (!resolveProvider("subsonic", res, req) || !subsonicProvider) return;
+    if (!resolveProvider("subsonic", res) || !subsonicProvider) return;
     const requested = typeof req.query.limit === "string" ? Number(req.query.limit) : NaN;
     const limit = Number.isSafeInteger(requested) && requested > 0 ? requested : undefined;
     try {
       res.json({ albums: await subsonicProvider.getLatestAlbums(limit) });
     } catch (err) {
-      const error = musicRequestError(err);
+      const error = err instanceof Error ? err : new Error(String(err));
       logger.error({ err: error }, "Subsonic latest albums failed");
       res.status(502).json({ error: error.message });
     }
   });
 
   router.get("/subsonic/cover", async (req, res) => {
-    if (!resolveProvider("subsonic", res, req) || !subsonicProvider) return;
+    if (!resolveProvider("subsonic", res) || !subsonicProvider) return;
     if (typeof req.query.id !== "string") {
       res.sendStatus(400);
       return;

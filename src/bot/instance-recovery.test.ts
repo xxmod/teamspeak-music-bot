@@ -4,6 +4,7 @@ import { BotInstance } from "./instance.js";
 import { AudioPlayer } from "../audio/player.js";
 import { PlayQueue } from "../audio/queue.js";
 import { BiliBiliProvider } from "../music/bilibili.js";
+import type { Platform } from "../music/provider.js";
 import { ManagedVoiceClientRegistry } from "./managed-voice-clients.js";
 
 function deferred<T>() {

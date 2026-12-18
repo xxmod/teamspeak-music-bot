@@ -11,7 +11,7 @@ import { OpenProtocolManager } from "../ts-protocol/open-protocol.js";
 import { AudioPlayer } from "../audio/player.js";
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import { analyzeAudioLoudness, BACKGROUND_ANALYZE_SECONDS } from "../audio/normalizer.js";
-import type { MusicProvider, Platform, Song } from "../music/provider.js";
+import type { MusicProvider, Platform, Song, SongUrlResult } from "../music/provider.js";
 import {
   parseCommand,
   canRunCommand,
@@ -1494,7 +1494,8 @@ export class BotInstance extends EventEmitter {
   }
 
   private playResolvedStream(result: SongUrlResult, position: number, duration: number, gainDb = 0): void {
-    if (gainDb !== 0) this.player.play(result.url, position, duration, gainDb, result.httpHeaders);
+    if (gainDb !== 0 && result.httpHeaders) this.player.play(result.url, position, duration, gainDb, result.httpHeaders);
+    else if (gainDb !== 0) this.player.play(result.url, position, duration, gainDb);
     else if (result.httpHeaders) this.player.play(result.url, position, duration, result.httpHeaders);
     else this.player.play(result.url, position, duration);
   }
