@@ -185,6 +185,16 @@ export function playbackRequestFailure(
   });
 }
 
+export function toPlayFailure(platform: Platform, songId: string, error: unknown): PlayFailure {
+  if (error instanceof SongUrlUnavailable) return error.failure;
+  return {
+    platform,
+    songId,
+    code: "unknown",
+    message: "无法获取播放地址",
+  };
+}
+
 export interface MusicProvider {
   readonly platform: Platform;
 

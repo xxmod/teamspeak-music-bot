@@ -58,18 +58,24 @@ describe("playback request timing", () => {
     vi.unstubAllGlobals();
   });
 
-  it("keeps the current clock when playAtIndex fails", async () => {
-    const store = usePlayerStore();
-    store.activeBotId = "a";
-    const current = timing({ serverElapsed: 63, serverSyncTime: 10_000, wasPlaying: true });
-    store.timings.a = current;
-    vi.spyOn(axios, "post").mockResolvedValue({ data: { ok: false, message: "播放失败" } });
+  it.each(["playSong", "playPlaylist", "playAlbum", "playArtist", "next", "playAtIndex"] as const)(
+    "keeps the current clock when %s fails",
+    async (action) => {
+      const store = usePlayerStore();
+      store.activeBotId = "a";
+      const current = timing({ serverElapsed: 63, serverSyncTime: 10_000, wasPlaying: true });
+      store.timings.a = current;
+      vi.spyOn(axios, "post").mockResolvedValue({ data: { ok: false, message: "播放失败" } });
 
-    await store.playAtIndex(1);
+      if (action === "playSong") await store.playSong(track);
+      else if (action === "next") await store.next();
+      else if (action === "playAtIndex") await store.playAtIndex(1);
+      else await store[action]("collection");
 
-    expect(store.timings.a).toEqual(current);
-    expect(store.notification?.type).toBe("error");
-  });
+      expect(store.timings.a).toEqual(current);
+      expect(store.notification?.type).toBe("error");
+    },
+  );
 
   it("keeps an in-flight elapsed response attached to its original bot", async () => {
     const store = usePlayerStore();

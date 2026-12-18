@@ -11,7 +11,7 @@ import { OpenProtocolManager } from "../ts-protocol/open-protocol.js";
 import { AudioPlayer } from "../audio/player.js";
 import { PlayQueue, PlayMode, type QueuedSong } from "../audio/queue.js";
 import { analyzeAudioLoudness, BACKGROUND_ANALYZE_SECONDS } from "../audio/normalizer.js";
-import { SongUrlUnavailable, type MusicProvider, type Platform, type Song, type SongUrlResult } from "../music/provider.js";
+import { SongUrlUnavailable, toPlayFailure, type MusicProvider, type Platform, type PlayFailure, type Song, type SongUrlResult } from "../music/provider.js";
 import {
   parseCommand,
   canRunCommand,
@@ -63,6 +63,13 @@ import {
 
 /** Reply sent when a non-admin invokes an admin-only chat command. */
 export const COMMAND_DENIED_MESSAGE = "⛔ 需要管理员权限（该命令仅限管理员服务器组）";
+
+async function startTrackForCommand(bot: BotInstance, song: QueuedSong | null): Promise<string | undefined> {
+  if (!song) return "No track to play";
+  let reason: string | undefined;
+  const started = await bot.resolveAndPlay(song, failure => { reason = failure.message; });
+  if (!started) return reason ? `Cannot play: ${song.name} — ${reason}` : `Cannot play: ${song.name}`;
+}
 
 /** Maps the persisted / command-line play-mode string to the PlayMode enum.
  *  Shared by the !mode command and the restart-restore path (#125). */
@@ -284,6 +291,8 @@ export class BotInstance extends EventEmitter {
   private fmCookieOverride: string | undefined;
   /** Results of the most recent !search, for "#N" selection (issue #90). */
   private lastSearchResults: Song[] = [];
+  /** Fences async resolveAndPlay requests against newer starts, stops, or clears. */
+  private playbackRequest?: symbol;
   /** 当前曲实际播放时长（试听片段秒数或完整 duration）；resolveAndPlay 赋值。 */
   private effectiveDuration: number | undefined;
   /** Format metadata belongs to the selected queue entry and its current URL. */
@@ -774,6 +783,7 @@ export class BotInstance extends EventEmitter {
 
   disconnect(): void {
     this.lifecycleGeneration++;
+    this.playbackRequest = undefined;
     this._cancelIdleTimer();
     this.voiceDucking.reset(true);
     // Cancel any pending live-queue snapshot before clearing so it can't fire
@@ -1051,7 +1061,7 @@ export class BotInstance extends EventEmitter {
         return this.cmdStop();
       case "next":
       case "skip":
-        return this.cmdNext();
+        return (await this.skipToNext()).message;
       case "prev":
         return this.cmdPrev();
       case "vol":
@@ -1187,31 +1197,48 @@ export class BotInstance extends EventEmitter {
     };
   }
 
-  /** Resolve URL for a song and start playing it. Skips to next if URL fails. */
-  async resolveAndPlay(song: QueuedSong): Promise<boolean> {
+  /** Resolve the URL and start playback if this request still owns the queue. */
+  async resolveAndPlay(
+    song: QueuedSong,
+    onFailure?: (failure: PlayFailure) => void,
+    commitQueue?: () => void,
+  ): Promise<boolean> {
+    const request = Symbol();
+    this.playbackRequest = request;
+    const generation = this.lifecycleGeneration;
     const subsonicSession = song.platform === "subsonic" ? this.subsonicSession : undefined;
     const isSubsonicInvalidated = () =>
       song.platform === "subsonic" &&
       (!isProviderEnabled(this.config, "subsonic") || this.subsonicSession !== subsonicSession);
+    const isCancelled = () =>
+      !this.connected ||
+      this.lifecycleGeneration !== generation ||
+      this.playbackRequest !== request ||
+      isSubsonicInvalidated() ||
+      (!commitQueue && typeof this.queue?.current === "function" && this.queue.current() !== song);
+    const fail = (message: string, code: PlayFailure["code"] = "unknown") => {
+      onFailure?.({ platform: song.platform, songId: song.id, code, message });
+    };
     if (isSubsonicInvalidated()) {
+      fail("Subsonic 音源已停用或已重新配置");
       return false;
     }
     if (!this.connected) {
       this.logger.warn({ songId: song.id, name: song.name }, "resolveAndPlay called on disconnected bot — skipping");
+      fail("机器人未连接到 TeamSpeak");
       return false;
     }
     if (song.platform === "local" && !this.isLocalAudioEnabled()) {
       this.logger.warn({ songId: song.id, name: song.name }, "Local audio playback disabled — refusing track");
+      fail("该机器人已关闭本地音频播放");
       return false;
     }
-    // Clear any accumulated skip votes — every fresh track starts with a
-    // clean slate, regardless of which code path loaded it (cmdPlay,
-    // cmdPlaylist, cmdAlbum, cmdFm, trackEnd auto-advance, etc.).
-    this.voteSkipUsers.clear();
-    const provider = this.getProviderFor(song.platform);
+    let isSpotify = false;
     try {
+      const provider = this.getProviderFor(song.platform);
       if (song.platform === "bilibili" && (!song.id.includes("?p=") || song.duration === 0)) {
         const detail = await provider.getSongDetail(song.id);
+        if (isCancelled()) return false;
         if (detail) {
           song.duration = detail.duration;
           song.name = detail.name;
@@ -1234,12 +1261,14 @@ export class BotInstance extends EventEmitter {
           const candidate = quality === undefined
             ? await provider.getSongUrl(song.id)
             : await provider.getSongUrl(song.id, quality);
+          if (isCancelled()) return false;
           if (candidate?.url) {
             selectedQuality = quality;
             result = candidate;
             break;
           }
         } catch (err) {
+          if (isCancelled()) return false;
           lastError = err;
           if (err instanceof SongUrlUnavailable && (
             err.failure.code === "upstream_request_failed" ||
@@ -1253,21 +1282,16 @@ export class BotInstance extends EventEmitter {
       if (!result && lastError) throw lastError;
       if (!result?.url) {
         this.logger.warn({ songId: song.id, name: song.name }, "No URL available, skipping");
+        fail("未返回可用播放地址");
         return false;
       }
-      if (isSubsonicInvalidated()) {
-        return false;
-      }
-      // Re-check connection state AFTER the network round-trip — the URL
-      // resolve can take multiple seconds and the user may have called stop
-      // during that window. Without this, we'd spawn ffmpeg on a
-      // disconnected bot and land back in the same "connected=false but
-      // playing=true" inconsistency that Bug C was about.
-      if (!this.connected) {
-        this.logger.warn(
-          { songId: song.id, name: song.name },
-          "bot disconnected during URL resolve — aborting playback",
-        );
+      if (isCancelled()) {
+        if (!this.connected) {
+          this.logger.warn(
+            { songId: song.id, name: song.name },
+            "bot disconnected during URL resolve — aborting playback",
+          );
+        }
         return false;
       }
       // Stage 2: a `spotify:` sentinel URI means the go-librespot sidecar
@@ -1275,46 +1299,26 @@ export class BotInstance extends EventEmitter {
       // it can't run (disabled / non-Linux / binary missing) keep the Stage-1
       // fallback message + skip so the queue keeps moving.
       if (isSpotifyUri(result.url)) {
+        isSpotify = true;
         const ready = await this.spotifyController.ensureStarted();
+        if (isCancelled()) return false;
         if (!ready) {
           this.logger.info({ songId: song.id, name: song.name }, "Spotify backend unavailable — skipping");
           await this.tsClient.sendTextMessage(SPOTIFY_UNAVAILABLE_MESSAGE);
+          fail("Spotify 播放服务不可用");
           return false;
         }
-        // `spotify:track:<id>` is the URI. go-librespot decodes into a SINGLE
-        // continuous FIFO/PCM stream, so per-track playback is just a REST
-        // playTrack — the stream keeps flowing. A false result means the
-        // sidecar failed the play (dead/errored backend): never attach the
-        // player to a dead stream — send the same fallback and skip.
         const played = await this.spotifyController.playTrack(result.url);
+        if (isCancelled()) return false;
         if (!played) {
           this.logger.info({ songId: song.id, name: song.name }, "Spotify playTrack failed — skipping");
           await this.tsClient.sendTextMessage(SPOTIFY_UNAVAILABLE_MESSAGE);
+          fail("Spotify 启动播放失败");
           return false;
         }
-        // Only ATTACH the persistent PCM stream when the player is NOT already
-        // attached to it. Gate on the player's ACTUAL external state, not the
-        // currentSourceIsSpotify flag: command paths (cmdPlay/cmdPlaylist/…)
-        // call player.stop() (which detaches the external stream) WITHOUT
-        // clearing the flag, so a stale-true flag would skip the re-attach and
-        // silence playback. playPcmStream internally fences the prior url-ffmpeg
-        // (so NO player.stop() here). On the gapless auto-advance path the
-        // player is still attached (isExternalActive() === true) so we do NOT
-        // re-attach — the sidecar rolls the SAME FIFO into the next track.
-        // KNOWN LIMITATION: on a gapless spotify->spotify advance the player's
-        // frame counter is not reset, so player.getElapsed() over-reads for the
-        // 2nd+ consecutive Spotify track. Cosmetic only — the authoritative
-        // elapsed shown to users is status.track.position from the backend poll.
-        if (!this.player.isExternalActive()) {
+        if (commitQueue) this.player.resetFailures?.();
+        if (commitQueue || !this.player.isExternalActive()) {
           this.player.playPcmStream(this.spotifyController.getPcmStream(), {
-            // The sidecar PCM pipe is long-lived; per-track end arrives via the
-            // controller "trackEnded" WS event, not stream EOF. A real EOF here
-            // means the sidecar died mid-session — RECOVER instead of emitting
-            // silence forever (which would also leave the player stuck in
-            // externalMode, so the re-attach gate skips every future track).
-            // Tear the controller down (next ensureStarted() rebuilds a fresh
-            // backend), stop the player (drop external mode so it re-attaches),
-            // and clear the flag so a non-spotify track isn't mis-handled.
             onExternalEnd: () => {
               this.logger.warn("Spotify PCM stream ended unexpectedly — recovering");
               this.spotifyController.stop();
@@ -1323,97 +1327,80 @@ export class BotInstance extends EventEmitter {
             },
           });
         } else {
-          // External-stream-reuse path: the persistent PCM stream is still
-          // attached (e.g. we arrived here via pause → skip-within-spotify,
-          // where the stream stays attached through the pause). playPcmStream —
-          // which is what puts the player into the 'playing' state — is skipped,
-          // so without this the player would stay 'paused' and emit silence
-          // while the sidecar decodes the new track (corner-case R3-3). resume()
-          // is a no-op on an already-playing player, so the normal (non-paused)
-          // spotify→spotify handoff is unaffected.
           this.player.resume();
         }
         this.finishCurrentPlayingTrack?.(false);
         this.currentPlayingTrack = { song, reported: false };
         this.currentSourceIsSpotify = true;
-        this.jellyfinReporter?.onStop();
         song.url = result.url;
-        // No trial clip for Spotify — full-track duration only (the near-end
-        // stall watchdog is disabled for the external stream anyway).
+        // Spotify has no preview clip or URL stall watchdog.
         this.effectiveDuration = song.duration;
-        this.autoPaused = false;
         this.currentStream = { song, url: result.url, isTrial: false };
-        this.database.addPlayHistory({
-          botId: this.id,
-          songId: song.id,
-          songName: song.name,
-          artist: song.artist,
-          album: song.album,
-          platform: song.platform,
-          coverUrl: song.coverUrl,
-          requestedBy: song.requestedBy,
-        });
-        void this.syncProfileToSong(song);
-        this.emit("stateChange");
-        return true;
-      }
-      // Non-Spotify track: if we were on Spotify, pause the sidecar so it stops
-      // decoding ahead before the URL ffmpeg reclaims the PCM buffer.
-      if (this.currentSourceIsSpotify) {
-        this.spotifyController.pause().catch((err) =>
-          this.logger.warn({ err }, "Failed to pause Spotify sidecar on source switch"));
-        this.currentSourceIsSpotify = false;
-      }
-      // OpenSubsonic stream URLs carry reusable authentication parameters.
-      if (song.platform !== "subsonic") song.url = result.url;
-      // 试听片段用试听时长（让 player nearEnd 正确触发自动切歌）；完整曲回退 song.duration
-      this.effectiveDuration = result.trialDuration ?? song.duration;
-      if (result.trialDuration) {
-        if (!song.name.startsWith("（VIP试听）")) {
-          song.name = `（VIP试听）${song.name}`;
+      } else {
+        let gainDb = 0;
+        if (this.config.audioNormalization?.enabled) {
+          gainDb = await this.resolveSongGain(song, result.url);
+          if (isCancelled()) return false;
         }
-      } else if (song.name.startsWith("（VIP试听）")) {
-        song.name = song.name.slice("（VIP试听）".length);
+        // Pause the sidecar before URL playback reclaims the PCM buffer.
+        if (this.currentSourceIsSpotify) {
+          this.spotifyController.pause().catch((err) =>
+            this.logger.warn({ err }, "Failed to pause Spotify sidecar on source switch"));
+          this.currentSourceIsSpotify = false;
+        }
+        if (commitQueue) this.player.resetFailures?.();
+        // OpenSubsonic stream URLs carry reusable authentication parameters.
+        if (song.platform !== "subsonic") song.url = result.url;
+        // 试听片段用试听时长（让 player nearEnd 正确触发自动切歌）；完整曲回退 song.duration
+        this.effectiveDuration = result.trialDuration ?? song.duration;
+        if (result.trialDuration) {
+          if (!song.name.startsWith("（VIP试听）")) {
+            song.name = `（VIP试听）${song.name}`;
+          }
+        } else if (song.name.startsWith("（VIP试听）")) {
+          song.name = song.name.slice("（VIP试听）".length);
+        }
+
+        const duration = this.effectiveDuration ?? 0;
+        this.currentStream = {
+          song,
+          url: result.url,
+          quality: result.quality ?? selectedQuality,
+          isTrial: result.trialDuration !== undefined,
+          scrobble: reportSubsonicPlay && {
+            report: reportSubsonicPlay,
+            listenedMs: 0,
+            thresholdMs: Math.min(
+              SUBSONIC_SCROBBLE_MAX_MS,
+              Math.max(SUBSONIC_SCROBBLE_MIN_MS, Number.isFinite(duration) ? duration * 500 : 0),
+            ),
+          },
+        };
+
+        this.finishCurrentPlayingTrack?.(false);
+        this.currentPlayingTrack = { song, reported: false };
+        this.playResolvedStream(result, 0, this.effectiveDuration, gainDb);
       }
+    } catch (err) {
+      if (isCancelled()) return false;
+      this.logger.error({ err, songId: song.id }, "Failed to resolve URL");
+      onFailure?.(toPlayFailure(song.platform, song.id, err));
+      return false;
+    }
 
-      const duration = this.effectiveDuration ?? 0;
-      this.currentStream = {
-        song,
-        url: result.url,
-        quality: result.quality ?? selectedQuality,
-        isTrial: result.trialDuration !== undefined,
-        scrobble: reportSubsonicPlay && {
-          report: reportSubsonicPlay,
-          listenedMs: 0,
-          thresholdMs: Math.min(
-            SUBSONIC_SCROBBLE_MAX_MS,
-            Math.max(SUBSONIC_SCROBBLE_MIN_MS, Number.isFinite(duration) ? duration * 500 : 0),
-          ),
-        },
-      };
-
-      this.finishCurrentPlayingTrack?.(false);
-      this.currentPlayingTrack = { song, reported: false };
-
-      let gainDb = 0;
-      if (this.config.audioNormalization?.enabled) {
-        gainDb = await this.resolveSongGain(song, result.url);
-      }
-
-      this.playResolvedStream(result, 0, this.effectiveDuration, gainDb);
-
-      if (this.config.audioNormalization?.enabled) {
-        this.preAnalyzeNextTrack();
-      }
-
-      // Jellyfin playback reporting: open a session for jellyfin tracks (the
-      // reporter closes the previous one itself); close any open session when
-      // playback moves to another source. Fire-and-forget — never blocks play.
-      if (song.platform === "jellyfin") this.jellyfinReporter?.onTrackStart(song.id);
+    // A direct play request commits its queue only after playback starts.
+    commitQueue?.();
+    this.voteSkipUsers.clear();
+    // Playback has started. Failures in bookkeeping must not skip a track
+    // or turn an otherwise successful playback request into an error.
+    this.autoPaused = false;
+    try {
+      if (!isSpotify && song.platform === "jellyfin") this.jellyfinReporter?.onTrackStart(song.id);
       else this.jellyfinReporter?.onStop();
-      // Fresh playback (re)start — clear auto-pause so a later occupancy
-      // change won't try to "resume" a track the user already restarted.
-      this.autoPaused = false;
+    } catch (err) {
+      this.logger.warn({ err, songId: song.id }, "Failed to report playback session");
+    }
+    try {
       this.database.addPlayHistory({
         botId: this.id,
         songId: song.id,
@@ -1424,16 +1411,17 @@ export class BotInstance extends EventEmitter {
         coverUrl: song.coverUrl,
         requestedBy: song.requestedBy,
       });
-      // Keep TeamSpeak-side profile updates on the same path for play/next/FM.
-      // Fire-and-forget: do not block playback resolution or hold isAdvancing lock
-      // while downloading cover art and uploading avatars to TS3.
-      void this.syncProfileToSong(song);
-      this.emit("stateChange");
-      return true;
     } catch (err) {
-      this.logger.error({ err, songId: song.id }, "Failed to resolve URL");
-      return false;
+      this.logger.warn({ err, songId: song.id }, "Failed to save play history");
     }
+    if (!isSpotify && this.config.audioNormalization?.enabled) {
+      this.preAnalyzeNextTrack();
+    }
+    this.emit("stateChange");
+    // Profile uploads can outlive a short track. Let the queue advance while
+    // the profile manager's generation checks discard superseded updates.
+    void this.syncProfileToSong(song);
+    return true;
   }
 
   /**
@@ -1757,62 +1745,60 @@ export class BotInstance extends EventEmitter {
     const { song, error } = await this.resolvePlayQuery(cmd);
     if (error) return error;
     const song0 = song!;
-    const ok = await this.playSingleSong(song0, requesterName, requesterId);
-    if (!ok) return `Cannot play: ${song0.name}`;
+    let why: string | undefined;
+    const ok = await this.playSingleSong(song0, requesterName, requesterId, (failure, currentTrackContinues) => {
+      why = currentTrackContinues
+        ? `Could not restart ${song0.name}. The current track is still playing: ${failure.message}`
+        : `Cannot play: ${song0.name} — ${failure.message}`;
+    });
+    if (!ok) return why ?? `Cannot play: ${song0.name}`;
     const current = this.queue.current();
     return `Now playing: ${current?.name ?? song0.name} - ${current?.artist ?? song0.artist}`;
   }
 
-  /**
-   * Play a single resolved song immediately, honoring config.playKeepsQueue:
-   *  - false (default): clear the queue and play only this song — today's
-   *    behavior. The prior track is stopped and released local uploads swept.
-   *  - true (and the queue is non-empty): insert the song after the current
-   *    track and jump to it (reusing addNext + playAt — no new queue logic), so
-   *    the rest of the queue survives and continues after it. FM auto-refill is
-   *    stopped (manual takeover), but existing queued songs are preserved.
-   *
-   * Shared by chat !play and the web /play-song route so the toggle decision
-   * lives in exactly one place (#119). Returns true if a track started playing.
-   */
-  async playSingleSong(song: QueuedSong, requesterName?: string, requesterId?: string): Promise<boolean> {
-    const s = this.withRequester(song, requesterName, requesterId);
-    if (this.config.playKeepsQueue && !this.queue.isEmpty()) {
-      const insertedAt =
-        this.queue.getCurrentIndex() < 0
-          ? this.queue.size()
-          : this.queue.getCurrentIndex() + 1;
-      this.finishCurrentPlayingTrack?.(false);
-      this.player.stop();
-      this.disableFmMode();
-      this.queue.addNext(s);
-      this.queue.playAt(insertedAt);
-      this.player.resetFailures();
-      // No sweep here: the queue is kept, so no local uploads were released.
-      const ok = await this.resolveAndPlay(this.queue.current()!);
-      song.name = this.queue.current()?.name ?? song.name;
-      return ok;
-    }
-    // Legacy replace behavior (default).
+  /** Start the requested song before changing the queue or stopping FM. */
+  async playSingleSong(
+    song: QueuedSong,
+    requesterName?: string,
+    requesterId?: string,
+    onFailure?: (failure: PlayFailure, currentTrackContinues?: boolean) => void,
+  ): Promise<boolean> {
+    const requested = this.withRequester(song, requesterName, requesterId);
     const previous = this.queue.current();
-    if (previous && !this.isSameSong(previous, s)) {
-      this.finishCurrentPlayingTrack?.(false);
-      this.player.stop();
+    const previousSession = previous && this.isSameSong(previous, requested)
+      ? this.player.getPlaybackSessionId?.()
+      : undefined;
+    const keepQueue = this.config.playKeepsQueue && !this.queue.isEmpty();
+    let failure: PlayFailure | undefined;
+    const started = await this.resolveAndPlay(requested, reason => { failure = reason; }, () => {
+      this.disableFmMode();
+      if (keepQueue) {
+        const currentIndex = this.queue.getCurrentIndex();
+        const index = currentIndex < 0 ? this.queue.size() : currentIndex + 1;
+        this.queue.addNext(requested);
+        this.queue.playAt(index);
+      } else {
+        this.queue.clear();
+        this.queue.add(requested);
+        this.queue.play();
+      }
+    });
+    if (!started) {
+      const currentTrackContinues = previousSession !== undefined &&
+        this.queue.current() === previous &&
+        this.player.getPlaybackSessionId?.() === previousSession &&
+        this.player.getState() === "playing";
+      onFailure?.(failure ?? {
+        platform: song.platform,
+        songId: song.id,
+        code: "unknown",
+        message: "播放请求已取消",
+      }, currentTrackContinues);
+      return false;
     }
-    this.queue.clear();
-    this.disableFmMode();
-    this.queue.add(s);
-    this.queue.play();
-
-    // Reset failure counter on user-initiated play
-    this.player.resetFailures();
-    const ok = await this.resolveAndPlay(this.queue.current()!);
-    // Sweep AFTER the new song is queued+resolved: the replaced songs are no
-    // longer referenced (and get deleted), but the song — if it is the same
-    // local upload that was already playing — stays referenced and is preserved.
-    this.sweepLocalAudio("replaced");
-    song.name = this.queue.current()?.name ?? song.name;
-    return ok;
+    if (!keepQueue) this.sweepLocalAudio("replaced");
+    song.name = requested.name;
+    return true;
   }
 
   /**
@@ -1867,10 +1853,10 @@ export class BotInstance extends EventEmitter {
     if (wasIdle) {
       this.queue.playAt(this.queue.size() - 1);
       this.player.resetFailures();
-      await this.resolveAndPlay(this.queue.current()!);
+      const failure = await startTrackForCommand(this, this.queue.current());
       this.emit("stateChange");
       const current = this.queue.current();
-      return `Now playing: ${current?.name ?? s.name} - ${current?.artist ?? s.artist}`;
+      return failure ?? `Now playing: ${current?.name ?? s.name} - ${current?.artist ?? s.artist}`;
     }
 
     this.emit("stateChange");
@@ -1899,11 +1885,10 @@ export class BotInstance extends EventEmitter {
     if (wasIdle) {
       this.queue.playAt(insertedAt);
       this.player.resetFailures();
-      const ok = await this.resolveAndPlay(this.queue.current()!);
+      const failure = await startTrackForCommand(this, this.queue.current());
       this.emit("stateChange");
       const current = this.queue.current();
-      if (!ok) return `Cannot play: ${current?.name ?? s.name}`;
-      return `Now playing: ${current?.name ?? s.name} - ${current?.artist ?? s.artist}`;
+      return failure ?? `Now playing: ${current?.name ?? s.name} - ${current?.artist ?? s.artist}`;
     }
 
     this.emit("stateChange");
@@ -1948,6 +1933,7 @@ export class BotInstance extends EventEmitter {
   }
 
   private cmdStop(): string {
+    this.playbackRequest = undefined;
     // Read the current song BEFORE queue.clear() so we can tell whether the
     // sidecar needs stopping.
     const isSpotify = this.queue.current()?.platform === "spotify";
@@ -1971,12 +1957,16 @@ export class BotInstance extends EventEmitter {
     return "Stopped and queue cleared";
   }
 
-  private async cmdNext(): Promise<string> {
-    await this.playNext();
+  async skipToNext(): Promise<{ ok: boolean; message: string }> {
+    if (!this.connected) throw new Error("Bot is not connected to TeamSpeak");
+    if (this.isAdvancing) return { ok: false, message: "正在切歌，请稍后" };
+    let reason: string | undefined;
+    const started = await this.playNext(3, failure => { reason = failure.message; });
     const current = this.queue.current();
-    if (current)
-      return `Now playing: ${current.name} - ${current.artist}`;
-    return "Queue is empty";
+    if (started && current) {
+      return { ok: true, message: `Now playing: ${current.name} - ${current.artist}` };
+    }
+    return { ok: false, message: reason ?? (current ? "没有可播放的下一首" : "队列为空") };
   }
 
   private async cmdPrev(): Promise<string> {
@@ -2045,6 +2035,7 @@ export class BotInstance extends EventEmitter {
   }
 
   private cmdClear(): string {
+    this.playbackRequest = undefined;
     this.spotifyController.stop();
     this.currentSourceIsSpotify = false;
     this.finishCurrentPlayingTrack?.(false);
@@ -2185,10 +2176,10 @@ export class BotInstance extends EventEmitter {
       this.queue.add(this.withRequester({ ...song, platform: provider.platform }, requesterName, requesterId));
     }
     const first = this.queue.play();
-    if (first) await this.resolveAndPlay(first);
+    const failure = await startTrackForCommand(this, first);
     this.sweepLocalAudio("queue_replaced");
     this.emit("stateChange");
-    return `Loaded ${songs.length} songs. Now playing: ${first?.name ?? "unknown"}`;
+    return failure ?? `Loaded ${songs.length} songs. Now playing: ${first?.name ?? "unknown"}`;
   }
 
   /**
@@ -2583,10 +2574,10 @@ export class BotInstance extends EventEmitter {
       this.queue.add(this.withRequester({ ...song, platform: provider.platform }, requesterName, requesterId));
     }
     const first = this.queue.play();
-    if (first) await this.resolveAndPlay(first);
+    const failure = await startTrackForCommand(this, first);
     this.sweepLocalAudio("queue_replaced");
     this.emit("stateChange");
-    return `Loaded ${songs.length} songs. Now playing: ${first?.name ?? "unknown"}`;
+    return failure ?? `Loaded ${songs.length} songs. Now playing: ${first?.name ?? "unknown"}`;
   }
 
   private async cmdFm(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
@@ -2698,10 +2689,10 @@ export class BotInstance extends EventEmitter {
     this.player.resetFailures();
 
     const first = this.queue.play();
-    if (first) await this.resolveAndPlay(first);
+    const failure = await startTrackForCommand(this, first);
     this.sweepLocalAudio("queue_replaced");
     this.emit("stateChange");
-    return `Artist mode: ${cmd.args} — ${filtered.length} songs loaded. Now playing: ${first?.name ?? "unknown"}`;
+    return failure ?? `Artist mode: ${cmd.args} — ${filtered.length} songs loaded. Now playing: ${first?.name ?? "unknown"}`;
   }
 
   private async refillFm(): Promise<void> {
@@ -2957,7 +2948,7 @@ export class BotInstance extends EventEmitter {
    *
    * Returns true if a song actually started playing, false otherwise.
    */
-  async playNext(maxRetries = 3): Promise<boolean> {
+  async playNext(maxRetries = 3, onFailure?: (failure: PlayFailure) => void): Promise<boolean> {
     if (this.isAdvancing || !this.connected) return false;
     this.isAdvancing = true;
     let started = false;
@@ -2968,7 +2959,7 @@ export class BotInstance extends EventEmitter {
       const effectiveRetries = this.isFmMode ? Math.max(maxRetries, 6) : maxRetries;
       const next = this.queue.next();
       if (next) {
-        started = await this.resolveAndPlay(next);
+        started = await this.resolveAndPlay(next, onFailure);
         if (!started) {
           for (let i = 0; i < effectiveRetries && this.connected; i++) {
             let retry = this.queue.next();
@@ -2977,7 +2968,7 @@ export class BotInstance extends EventEmitter {
               retry = this.queue.next();
             }
             if (!retry) break;
-            if (await this.resolveAndPlay(retry)) {
+            if (await this.resolveAndPlay(retry, onFailure)) {
               started = true;
               break;
             }
@@ -2997,7 +2988,7 @@ export class BotInstance extends EventEmitter {
           for (let i = 0; i <= effectiveRetries && this.connected; i++) {
             const refillNext = this.queue.next();
             if (!refillNext) break;
-            if (await this.resolveAndPlay(refillNext)) {
+            if (await this.resolveAndPlay(refillNext, onFailure)) {
               started = true;
               break;
             }

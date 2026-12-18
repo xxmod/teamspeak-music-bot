@@ -621,8 +621,7 @@ export const usePlayerStore = defineStore('player', {
         } else {
           this.notify(`正在播放：${song.name} - ${song.artist}`, 'success');
         }
-        this._setTiming(botId, { serverElapsed: 0 });
-        this._syncAfterAction();
+        if (res.data?.ok === true) void this.syncElapsed(botId);
       } catch (err: any) {
         this.notify(`播放失败: ${err.response?.data?.error || err.message}`, 'error');
       }
@@ -733,8 +732,7 @@ export const usePlayerStore = defineStore('player', {
         if (res.data?.message) {
           this.notify(res.data.message, res.data.ok === false ? 'error' : 'success');
         }
-        this._setTiming(botId, { serverElapsed: 0 });
-        this._syncAfterAction();
+        if (res.data?.ok === true) void this.syncElapsed(botId);
       } catch (e: any) {
         // A 403 here means a guest lacks the "play entire collection" permission
         // (issue #103) — surface it instead of failing silently.
@@ -743,15 +741,15 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async playAlbum(albumId: string, platform = 'netease') {
-      if (!this.activeBotId) return;
+      const botId = this.activeBotId;
+      if (!botId) return;
       this.notify('正在加载并播放专辑...', 'info');
       try {
-        const res = await axios.post(`/api/player/${this.activeBotId}/play-album`, { albumId, platform });
+        const res = await axios.post(`/api/player/${botId}/play-album`, { albumId, platform });
         if (res.data?.message) {
           this.notify(res.data.message, res.data.ok === false ? 'error' : 'success');
         }
-        this._setTiming(this.activeBotId, { serverElapsed: 0 });
-        this._syncAfterAction();
+        if (res.data?.ok === true) void this.syncElapsed(botId);
       } catch (e: any) {
         this.notify(e?.response?.status === 403 ? '没有权限播放整个专辑' : '播放专辑失败', 'error');
       }
@@ -763,18 +761,18 @@ export const usePlayerStore = defineStore('player', {
      * trips, so the caller gets a "loading" notice first.
      */
     async playArtist(artistId: string, platform = 'netease') {
-      if (!this.activeBotId) return;
+      const botId = this.activeBotId;
+      if (!botId) return;
       this.notify('正在载入该歌手的全部歌曲…', 'info');
       try {
         const res = await axios.post(
-          `/api/player/${this.activeBotId}/play-artist`,
+          `/api/player/${botId}/play-artist`,
           { artistId, platform },
         );
         if (res.data?.message) {
           this.notify(res.data.message, res.data.ok === false ? 'error' : 'info');
         }
-        this._setTiming(this.activeBotId, { serverElapsed: 0 });
-        this._syncAfterAction();
+        if (res.data?.ok === true) void this.syncElapsed(botId);
       } catch (e: any) {
         const status = e?.response?.status;
         this.notify(
@@ -810,10 +808,11 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async next() {
-      if (!this.activeBotId) return;
-      await axios.post(`/api/player/${this.activeBotId}/next`);
-      this._setTiming(this.activeBotId, { serverElapsed: 0 });
-      this._syncAfterAction();
+      const botId = this.activeBotId;
+      if (!botId) return;
+      const res = await axios.post(`/api/player/${botId}/next`);
+      if (res.data?.ok === false && res.data?.message) this.notify(res.data.message, 'error');
+      if (res.data?.ok === true) void this.syncElapsed(botId);
     },
 
     async prev() {
