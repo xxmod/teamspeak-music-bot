@@ -2,7 +2,7 @@ import { createHash, randomBytes } from "node:crypto";
 import type Database from "better-sqlite3";
 
 export const SESSION_TTL_MS = 7 * 24 * 60 * 60 * 1000; // 7 days
-export const GUEST_SESSION_TTL_MS = 24 * 60 * 60 * 1000; // 1 day — guests are short-lived
+export const GUEST_SESSION_TTL_MS = SESSION_TTL_MS; // 7 days — persist guest cookies like regular users
 export const SESSION_TOUCH_INTERVAL_MS = 60 * 60 * 1000; // 1 hour
 export const MAX_SESSIONS_PER_USER = 10;
 
@@ -83,8 +83,6 @@ export function createSessionStore(db: Database.Database): SessionStore {
         return null;
       }
       if (now - row.lastSeenAt > SESSION_TOUCH_INTERVAL_MS) {
-        // Refresh against the role's own TTL — guests are short-lived (1d) and
-        // must NOT be bumped to the member/admin 7d window on touch.
         const ttl = row.role === "guest" ? GUEST_SESSION_TTL_MS : SESSION_TTL_MS;
         touchStmt.run(now, now + ttl, id);
       }

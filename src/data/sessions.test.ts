@@ -156,27 +156,30 @@ describe("guest sessions", () => {
     expect(n).toBe(MAX_SESSIONS_PER_USER + 3);
   });
 
-  it("ttlMs sets a shorter expiry than the default", () => {
-    const { expiresAt } = sessions.createSession("__guest__", { ttlMs: GUEST_SESSION_TTL_MS, skipCap: true });
-    expect(expiresAt).toBeLessThanOrEqual(Date.now() + GUEST_SESSION_TTL_MS + 50);
+  it("ttlMs sets a custom expiry when provided", () => {
+    const customTtl = 60 * 60 * 1000;
+    const { expiresAt } = sessions.createSession("__guest__", { ttlMs: customTtl, skipCap: true });
+    expect(expiresAt).toBeLessThanOrEqual(Date.now() + customTtl + 50);
+    expect(expiresAt).toBeLessThan(Date.now() + SESSION_TTL_MS);
   });
 
-  it("validateAndTouch refreshes a guest session to GUEST_SESSION_TTL_MS (1d), not SESSION_TTL_MS (7d)", () => {
-    const { token } = sessions.createSession("__guest__", { ttlMs: GUEST_SESSION_TTL_MS, skipCap: true });
+  it("guest sessions persist for SESSION_TTL_MS (7d) and validateAndTouch refreshes to 7d", () => {
+    expect(GUEST_SESSION_TTL_MS).toBe(SESSION_TTL_MS);
+    const { token, expiresAt } = sessions.createSession("__guest__", { ttlMs: GUEST_SESSION_TTL_MS, skipCap: true });
+    expect(expiresAt).toBeGreaterThan(Date.now() + SESSION_TTL_MS - 5000);
+    expect(expiresAt).toBeLessThanOrEqual(Date.now() + SESSION_TTL_MS + 5000);
+
     // Force the touch branch: backdate lastSeenAt past the touch interval.
     botDb.db
-      .prepare("UPDATE sessions SET lastSeenAt = ? WHERE userId = '__guest__'")
-      .run(Date.now() - (SESSION_TOUCH_INTERVAL_MS + 1000));
+      .prepare("UPDATE sessions SET lastSeenAt = ?, expiresAt = ? WHERE userId = '__guest__'")
+      .run(Date.now() - (SESSION_TOUCH_INTERVAL_MS + 1000), Date.now() + 60_000);
     const result = sessions.validateAndTouch(token);
     expect(result?.role).toBe("guest");
     const row = botDb.db
       .prepare("SELECT expiresAt FROM sessions WHERE userId = '__guest__'")
       .get() as { expiresAt: number };
-    // Should refresh to ~now + 1 day, NOT now + 7 days.
-    expect(row.expiresAt).toBeGreaterThan(Date.now() + GUEST_SESSION_TTL_MS - 5000);
-    expect(row.expiresAt).toBeLessThanOrEqual(Date.now() + GUEST_SESSION_TTL_MS + 5000);
-    // Sanity: well below the 7d window.
-    expect(row.expiresAt).toBeLessThan(Date.now() + SESSION_TTL_MS);
+    expect(row.expiresAt).toBeGreaterThan(Date.now() + SESSION_TTL_MS - 5000);
+    expect(row.expiresAt).toBeLessThanOrEqual(Date.now() + SESSION_TTL_MS + 5000);
   });
 
   it("validateAndTouch still refreshes a non-guest (admin) session to SESSION_TTL_MS (7d) on touch", () => {
