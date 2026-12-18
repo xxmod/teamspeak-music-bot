@@ -482,13 +482,7 @@ export const usePlayerStore = defineStore('player', {
     },
 
     async fetchQueue() {
-      if (!this.activeBotId) return;
-      try {
-        const res = await axios.get(`/api/player/${this.activeBotId}/queue`);
-        this.queues[this.activeBotId] = res.data.queue ?? [];
-      } catch {
-        // ignore
-      }
+      if (this.activeBotId) await this.fetchQueueForBot(this.activeBotId);
     },
 
     async fetchQueueForBot(botId: string) {
@@ -869,15 +863,18 @@ export const usePlayerStore = defineStore('player', {
       this.notify(`正在开启 ${label}，正在获取推荐曲目...`, 'info');
       try {
         const res = await axios.post(`/api/player/${botId}/fm`, { platform });
-        if (res.data?.message) {
+        if (this.activeBotId === botId && res.data?.message) {
           const isError = res.data.ok === false;
           this.notify(res.data.message, isError ? 'error' : 'success');
         }
-        this._setTiming(botId, { serverElapsed: 0 });
-        this._syncAfterAction();
-        this.fetchQueue();
+        if (res.data?.ok === true) {
+          void this.syncElapsed(botId);
+          void this.fetchQueueForBot(botId);
+        }
       } catch (err: any) {
-        this.notify(`开启 ${label} 失败: ${err.response?.data?.error || err.message}`, 'error');
+        if (this.activeBotId === botId) {
+          this.notify(`开启 ${label} 失败: ${err.response?.data?.error || err.message}`, 'error');
+        }
       }
     },
 
