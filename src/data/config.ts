@@ -100,6 +100,52 @@ export const DEFAULT_TURNSTILE_CONFIG: TurnstileConfig = {
   secretKey: "",
 };
 
+export type AppleMusicMatchPlatform = "netease" | "qq" | "kugou";
+export const APPLE_MUSIC_MATCH_PLATFORMS = ["netease", "qq", "kugou"] as const;
+
+export interface AppleMusicConfig {
+  /** 跨平台匹配优先级顺序（自动跳过未启用的平台），默认 ["netease", "qq", "kugou"] */
+  matchOrder: AppleMusicMatchPlatform[];
+  /** 可选 HTTP/HTTPS 代理地址（例如 "http://127.0.0.1:42251"，留空直连） */
+  proxyUrl: string;
+  /** 可选个人 Apple Music Media-User-Token（只写不回显，用于解析私有资料库歌单 library/playlist/p.xxx） */
+  mediaUserToken: string;
+}
+
+export const DEFAULT_APPLE_MUSIC_CONFIG: AppleMusicConfig = {
+  matchOrder: ["netease", "qq", "kugou"],
+  proxyUrl: "",
+  mediaUserToken: "",
+};
+
+export function sanitizeAppleMusicProxyUrl(raw: unknown): string {
+  if (typeof raw !== "string") return "";
+  const trimmed = raw.trim();
+  if (!trimmed) return "";
+  try {
+    const parsed = new URL(trimmed);
+    if (parsed.protocol !== "http:" && parsed.protocol !== "https:") return "";
+    if (!parsed.hostname) return "";
+    return trimmed;
+  } catch {
+    return "";
+  }
+}
+
+export function sanitizeAppleMusicMatchOrder(raw: unknown): AppleMusicMatchPlatform[] {
+  if (!Array.isArray(raw)) return [...DEFAULT_APPLE_MUSIC_CONFIG.matchOrder];
+  const seen = new Set<AppleMusicMatchPlatform>();
+  for (const item of raw) {
+    if (
+      typeof item === "string" &&
+      (APPLE_MUSIC_MATCH_PLATFORMS as readonly string[]).includes(item)
+    ) {
+      seen.add(item as AppleMusicMatchPlatform);
+    }
+  }
+  return seen.size > 0 ? Array.from(seen) : [...DEFAULT_APPLE_MUSIC_CONFIG.matchOrder];
+}
+
 /**
  * Providers gated by `enabledProviders`. Not listed here:
  *  - "local"   → governed by the existing `localAudioEnabled` flag
@@ -218,6 +264,10 @@ export interface BotConfig {
    * Cloudflare Turnstile CAPTCHA verification settings for WebUI login/guest entry.
    */
   turnstile: TurnstileConfig;
+  /**
+   * Apple Music 歌单链接解析与跨平台匹配配置。
+   */
+  appleMusic: AppleMusicConfig;
 }
 
 export function getDefaultConfig(): BotConfig {
@@ -293,6 +343,10 @@ export function getDefaultConfig(): BotConfig {
     },
     musicDownload: { ...DEFAULT_MUSIC_DOWNLOAD_CONFIG },
     turnstile: { ...DEFAULT_TURNSTILE_CONFIG },
+    appleMusic: {
+      ...DEFAULT_APPLE_MUSIC_CONFIG,
+      matchOrder: [...DEFAULT_APPLE_MUSIC_CONFIG.matchOrder],
+    },
   };
 }
 
@@ -574,6 +628,23 @@ export function loadConfig(path: string): BotConfig {
       secretKey: tsSecretKey,
     };
 
+    // appleMusic -> sanitize matchOrder, http/https proxyUrl, and mediaUserToken
+    const rawAm = partial.appleMusic;
+    const partialAm =
+      rawAm !== null &&
+      typeof rawAm === "object" &&
+      !Array.isArray(rawAm)
+        ? (rawAm as Partial<AppleMusicConfig>)
+        : {};
+    const appleMusic: AppleMusicConfig = {
+      matchOrder: sanitizeAppleMusicMatchOrder(partialAm.matchOrder),
+      proxyUrl: sanitizeAppleMusicProxyUrl(partialAm.proxyUrl),
+      mediaUserToken:
+        typeof partialAm.mediaUserToken === "string"
+          ? partialAm.mediaUserToken.trim()
+          : defaults.appleMusic.mediaUserToken,
+    };
+
     return {
       ...defaults,
       ...partial,
@@ -590,6 +661,7 @@ export function loadConfig(path: string): BotConfig {
       audioNormalization,
       musicDownload,
       turnstile,
+      appleMusic,
     };
   }
 }

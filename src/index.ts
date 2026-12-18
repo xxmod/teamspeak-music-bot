@@ -10,6 +10,7 @@ import { BiliBiliProvider } from "./music/bilibili.js";
 import { LocalMusicProvider } from "./music/local.js";
 import { KugouProvider } from "./music/kugou.js";
 import { JellyfinProvider } from "./music/jellyfin.js";
+import { AppleMusicPlaylistService } from "./music/applemusic/index.js";
 import { SpotifyProvider } from "./music/spotify/provider.js";
 import { SpotifyOAuth, createFileOAuthTokenStore } from "./music/spotify/spotify-oauth.js";
 import { createCookieStore } from "./music/auth.js";
@@ -137,6 +138,16 @@ async function main() {
     ),
   });
 
+  const appleMusicService = new AppleMusicPlaylistService({
+    providers: {
+      netease: neteaseProvider,
+      qq: qqProvider,
+      kugou: kugouProvider,
+    },
+    getConfig: () => config,
+    logger,
+  });
+
   const botManager = new BotManager(
     neteaseProvider,
     qqProvider,
@@ -152,7 +163,8 @@ async function main() {
     spotifyProvider,
     SPOTIFY_DATA_DIR,
     spotifyOAuth,
-    jellyfinProvider
+    jellyfinProvider,
+    appleMusicService
   );
   await botManager.loadSavedBots();
 
@@ -166,6 +178,7 @@ async function main() {
     kugouProvider,
     spotifyProvider,
     jellyfinProvider,
+    appleMusicService,
     database: db,
     avatarStore,
     config,

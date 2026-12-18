@@ -1146,4 +1146,71 @@ describe("music router download endpoints", () => {
   });
 });
 
+describe("music router POST /applemusic/parse-playlist", () => {
+  it("returns parsed playlist for valid URL and maps errors cleanly", async () => {
+    const { AppleMusicParseError } = await import("../../music/applemusic/index.js");
+    const parsePlaylist = vi.fn().mockResolvedValue({
+      id: "pl.u-123",
+      name: "我的歌单",
+      description: "精选",
+      coverUrl: "https://img/400x400bb.jpg",
+      songCount: 1,
+      storefront: "cn",
+      scope: "catalog",
+      tracks: [
+        { id: "1", name: "晴天", artist: "周杰伦", album: "叶惠美", duration: 269, coverUrl: "" },
+      ],
+    });
+    const fakeAmService = { parsePlaylist } as any;
+    const router = createMusicRouter(
+      fakeProvider("netease"),
+      fakeProvider("qq"),
+      fakeProvider("bilibili"),
+      pino({ level: "silent" }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      fakeAmService,
+    );
+    const app = express();
+    app.use(express.json());
+    app.use("/api/music", router);
+
+    // Invalid URL -> 400
+    const badRes = await request(app)
+      .post("/api/music/applemusic/parse-playlist")
+      .send({ url: "https://music.163.com/#/playlist?id=123" });
+    expect(badRes.status).toBe(400);
+
+    // Valid URL -> 200
+    const okRes = await request(app)
+      .post("/api/music/applemusic/parse-playlist")
+      .send({ url: "https://music.apple.com/cn/playlist/test/pl.u-123" });
+    expect(okRes.status).toBe(200);
+    expect(okRes.body.playlist.name).toBe("我的歌单");
+    expect(okRes.body.playlist.tracks).toHaveLength(1);
+
+    // Private playlist missing token -> 400
+    parsePlaylist.mockRejectedValueOnce(
+      new AppleMusicParseError("PRIVATE_TOKEN_REQUIRED", 400, "缺少 Media-User-Token"),
+    );
+    const privRes = await request(app)
+      .post("/api/music/applemusic/parse-playlist")
+      .send({ url: "https://music.apple.com/library/playlist/p.Private1" });
+    expect(privRes.status).toBe(400);
+    expect(privRes.body.code).toBe("PRIVATE_TOKEN_REQUIRED");
+
+    // Upstream failure -> 502
+    parsePlaylist.mockRejectedValueOnce(new Error("upstream timeout"));
+    const failRes = await request(app)
+      .post("/api/music/applemusic/parse-playlist")
+      .send({ url: "https://music.apple.com/cn/playlist/test/pl.u-123" });
+    expect(failRes.status).toBe(502);
+  });
+});
+
 

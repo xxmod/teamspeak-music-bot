@@ -3,7 +3,9 @@ import type { MusicProvider } from "../../music/provider.js";
 import { YouTubeProvider } from "../../music/youtube.js";
 import type { CookieStore } from "../../music/auth.js";
 import type { Logger } from "../../logger.js";
-import type { BotConfig, JellyfinConfig } from "../../data/config.js";
+import type { AppleMusicConfig, BotConfig, JellyfinConfig } from "../../data/config.js";
+import type { AppleMusicTestResult } from "../../music/applemusic/types.js";
+import { maskProxyUrl } from "../../music/applemusic/http.js";
 import { requirePermission } from "../middleware/requirePermission.js";
 import { requireNotGuest } from "../middleware/requireNotGuest.js";
 
@@ -16,7 +18,12 @@ export function createAuthRouter(
   kugouProvider?: MusicProvider,
   spotifyProvider?: MusicProvider,
   jellyfinProvider?: MusicProvider,
-  config?: BotConfig
+  config?: BotConfig,
+  appleMusicService?: {
+    testConnection: (
+      candidate?: Partial<AppleMusicConfig> & { clearMediaUserToken?: boolean },
+    ) => Promise<AppleMusicTestResult>;
+  },
 ): Router {
   const router = Router();
   // YouTube is auth-less; we only use this instance so /auth/status can
@@ -123,6 +130,39 @@ export function createAuthRouter(
       res.json(await testable.testConnection(candidate));
     } catch (err) {
       logger.error({ err }, "Jellyfin test connection failed");
+      res.status(500).json({ error: (err as Error).message });
+    }
+  });
+
+  router.post("/applemusic/test", requirePermission("platform.auth"), async (req, res) => {
+    if (!appleMusicService) {
+      res.status(501).json({ error: "Apple Music service not available" });
+      return;
+    }
+    try {
+      const body = (req.body ?? {}) as Partial<AppleMusicConfig> & {
+        clearMediaUserToken?: boolean;
+      };
+      const storedProxy = config?.appleMusic?.proxyUrl ?? "";
+      let proxyUrl: string | undefined;
+      if (typeof body.proxyUrl === "string") {
+        const trimmed = body.proxyUrl.trim();
+        if (storedProxy && trimmed === maskProxyUrl(storedProxy)) {
+          proxyUrl = storedProxy;
+        } else {
+          proxyUrl = trimmed;
+        }
+      }
+      const result = await appleMusicService.testConnection({
+        ...(proxyUrl !== undefined ? { proxyUrl } : {}),
+        ...(typeof body.mediaUserToken === "string" && body.mediaUserToken.trim()
+          ? { mediaUserToken: body.mediaUserToken.trim() }
+          : {}),
+        clearMediaUserToken: body.clearMediaUserToken === true,
+      });
+      res.json(result);
+    } catch (err) {
+      logger.error({ err }, "Apple Music test connection failed");
       res.status(500).json({ error: (err as Error).message });
     }
   });

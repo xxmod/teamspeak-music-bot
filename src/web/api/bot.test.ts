@@ -1030,3 +1030,100 @@ describe("bot router /settings turnstile block + /turnstile/test", () => {
     expect(sentBody.get("secret")).toBe("0xSTORED_SEC");
   });
 });
+
+describe("bot router /settings appleMusic block", () => {
+  let tmpDir: string;
+  let configPath: string;
+  let config: BotConfig;
+  let botDb: BotDatabase;
+  let configureCalls: Array<BotConfig["appleMusic"]>;
+
+  beforeEach(() => {
+    botDb = createDatabase(":memory:");
+    tmpDir = mkdtempSync(join(tmpdir(), "botsettings-am-"));
+    configPath = join(tmpDir, "config.json");
+    config = getDefaultConfig();
+    configureCalls = [];
+  });
+
+  afterEach(() => {
+    botDb.close();
+    rmSync(tmpDir, { recursive: true, force: true });
+  });
+
+  function mountBot() {
+    const fakeManager = { getAllBots: () => [] } as unknown as BotManager;
+    const avatarStore = createAvatarStore(tmpDir);
+    const app = express();
+    app.use(express.json());
+    app.use((req, _res, next) => {
+      (req as { user?: unknown }).user = { role: "admin" };
+      next();
+    });
+    app.use(
+      "/api/bot",
+      createBotRouter(
+        fakeManager,
+        config,
+        configPath,
+        pino({ level: "silent" }),
+        botDb,
+        avatarStore,
+        undefined,
+        undefined,
+        undefined,
+        undefined,
+        { configure: (cfg) => configureCalls.push({ ...cfg, matchOrder: [...cfg.matchOrder] }) },
+      ),
+    );
+    return app;
+  }
+
+  it("masks mediaUserToken and proxy password on GET and preserves them on partial POST", async () => {
+    config.appleMusic = {
+      matchOrder: ["qq", "netease", "kugou"],
+      proxyUrl: "http://alice:mySecretPass@127.0.0.1:42251",
+      mediaUserToken: "super-secret-mut",
+    };
+    const app = mountBot();
+
+    const getRes = await request(app).get("/api/bot/settings");
+    expect(getRes.status).toBe(200);
+    expect(getRes.body.appleMusic).toEqual({
+      matchOrder: ["qq", "netease", "kugou"],
+      proxyUrl: "http://alice:***@127.0.0.1:42251",
+      hasMediaUserToken: true,
+    });
+    expect(JSON.stringify(getRes.body)).not.toContain("mySecretPass");
+    expect(JSON.stringify(getRes.body)).not.toContain("super-secret-mut");
+
+    // Re-posting the masked proxyUrl and blank token keeps stored credentials intact
+    const postRes = await request(app).post("/api/bot/settings").send({
+      appleMusic: {
+        matchOrder: ["kugou", "qq", "netease"],
+        proxyUrl: "http://alice:***@127.0.0.1:42251",
+        mediaUserToken: "",
+      },
+    });
+    expect(postRes.status).toBe(200);
+    expect(config.appleMusic.matchOrder).toEqual(["kugou", "qq", "netease"]);
+    expect(config.appleMusic.proxyUrl).toBe("http://alice:mySecretPass@127.0.0.1:42251");
+    expect(config.appleMusic.mediaUserToken).toBe("super-secret-mut");
+    expect(configureCalls).toHaveLength(1);
+
+    // clearMediaUserToken clears only the token
+    const clearRes = await request(app).post("/api/bot/settings").send({
+      appleMusic: { clearMediaUserToken: true },
+    });
+    expect(clearRes.status).toBe(200);
+    expect(config.appleMusic.mediaUserToken).toBe("");
+    expect(clearRes.body.appleMusic.hasMediaUserToken).toBe(false);
+
+    // Invalid proxyUrl is rejected with 400 without mutating config
+    const badProxyRes = await request(app).post("/api/bot/settings").send({
+      appleMusic: { proxyUrl: "socks5://127.0.0.1:1080" },
+    });
+    expect(badProxyRes.status).toBe(400);
+    expect(config.appleMusic.proxyUrl).toBe("http://alice:mySecretPass@127.0.0.1:42251");
+  });
+});

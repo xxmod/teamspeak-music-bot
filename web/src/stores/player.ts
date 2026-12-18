@@ -490,7 +490,9 @@ export const usePlayerStore = defineStore('player', {
     },
 
     notify(message: string, type: 'error' | 'info' | 'success' = 'info') {
-      this.notification = { id: Date.now(), message, type };
+      const prevId = this.notification?.id ?? 0;
+      const nextId = Math.max(Date.now(), prevId + 1);
+      this.notification = { id: nextId, message, type };
     },
 
     /**
@@ -593,34 +595,87 @@ export const usePlayerStore = defineStore('player', {
         const handled = await this.checkBilibiliMultiPart(song, 'playNext');
         if (handled) return;
       }
-      const res = await axios.post(`/api/player/${botId}/play-next-song`, { song });
-      if (res.data?.message) {
-        this.notify(res.data.message, res.data.ok === false ? 'error' : 'info');
+      try {
+        const res = await axios.post(`/api/player/${botId}/play-next-song`, { song });
+        const ok = res.data?.ok !== false;
+        const msg = res.data?.message || `已加入下一首：${song.name} - ${song.artist}`;
+        this.notify(msg, ok ? 'success' : 'error');
+        // Refresh queue so the inserted item shows up in the side panel
+        this.fetchQueue();
+      } catch (err: any) {
+        const msg = err?.response?.status === 403
+          ? '没有权限插播下一首'
+          : `加入下一首失败: ${err?.response?.data?.error || err?.message || '请稍后重试'}`;
+        this.notify(msg, 'error');
       }
-      // Refresh queue so the inserted item shows up in the side panel
-      this.fetchQueue();
     },
 
     async addToQueue(query: string, platform = 'netease') {
       const botId = await this.ensureActiveBot();
-      if (!botId) return;
-      await axios.post(`/api/player/${botId}/add`, { query, platform });
+      if (!botId) {
+        this.notify('未检测到可用的音乐机器人，请先确保机器人已启动并连接', 'error');
+        return;
+      }
+      try {
+        const res = await axios.post(`/api/player/${botId}/add`, { query, platform });
+        const msg = res.data?.message || `已加入队列：${query}`;
+        this.notify(msg, 'success');
+        this.fetchQueue();
+      } catch (err: any) {
+        const msg = err?.response?.status === 403
+          ? '没有权限添加到队列'
+          : `添加到队列失败: ${err?.response?.data?.error || err?.message || '请稍后重试'}`;
+        this.notify(msg, 'error');
+      }
     },
 
     async addToQueueById(songId: string, platform = 'netease') {
       const botId = await this.ensureActiveBot();
-      if (!botId) return;
-      await axios.post(`/api/player/${botId}/add-by-id`, { songId, platform });
+      if (!botId) {
+        this.notify('未检测到可用的音乐机器人，请先确保机器人已启动并连接', 'error');
+        return;
+      }
+      try {
+        const res = await axios.post(`/api/player/${botId}/add-by-id`, { songId, platform });
+        const msg = res.data?.message || '已加入队列';
+        this.notify(msg, 'success');
+        this.fetchQueue();
+      } catch (err: any) {
+        const msg = err?.response?.status === 403
+          ? '没有权限添加到队列'
+          : `添加到队列失败: ${err?.response?.data?.error || err?.message || '请稍后重试'}`;
+        this.notify(msg, 'error');
+      }
     },
 
-    async addSong(song: Song, skipPartCheck = false) {
+    async addSong(song: Song, skipPartCheck = false, silent = false) {
       const botId = await this.ensureActiveBot();
-      if (!botId) return;
+      if (!botId) {
+        if (!silent) {
+          this.notify('未检测到可用的音乐机器人，请先确保机器人已启动并连接', 'error');
+        }
+        return;
+      }
       if (!skipPartCheck && song.platform === 'bilibili' && !song.id.includes('?p=')) {
         const handled = await this.checkBilibiliMultiPart(song, 'add');
         if (handled) return;
       }
-      await axios.post(`/api/player/${botId}/add-song`, { song });
+      try {
+        const res = await axios.post(`/api/player/${botId}/add-song`, { song });
+        if (!silent) {
+          const ok = res.data?.ok !== false;
+          const msg = res.data?.message || `已加入队列：${song.name} - ${song.artist}`;
+          this.notify(msg, ok ? 'success' : 'error');
+          this.fetchQueue();
+        }
+      } catch (err: any) {
+        if (!silent) {
+          const msg = err?.response?.status === 403
+            ? '没有权限添加到队列'
+            : `添加到队列失败: ${err?.response?.data?.error || err?.message || '请稍后重试'}`;
+          this.notify(msg, 'error');
+        }
+      }
     },
 
     async playPlaylist(playlistId: string, platform = 'netease') {
@@ -1140,7 +1195,7 @@ export const usePlayerStore = defineStore('player', {
         }
         await this.playSong(songs[0]);
         for (const song of songs.slice(1)) {
-          await this.addSong(song);
+          await this.addSong(song, false, true);
         }
         this.notify(`已加入 ${songs.length} 首`, 'info');
         this.fetchQueue();

@@ -6,6 +6,12 @@ import type { Logger } from "../../logger.js";
 import { parseCommand } from "../../bot/commands.js";
 import { requireBotAccess } from "../middleware/requirePermission.js";
 import { authorize } from "../middleware/authorize.js";
+import {
+  AppleMusicParseError,
+  parseAppleMusicPlaylistUrl,
+  type AppleMusicPlaylistService,
+  type AppleMusicTrack,
+} from "../../music/applemusic/index.js";
 
 /** Hard cap on how many tracks one "播放全部" request may queue — a safety net
  *  against a pathological catalogue (and against an upstream paging bug). */
@@ -40,6 +46,7 @@ export function createPlayerRouter(
   neteaseProvider?: MusicProvider,
   qqProvider?: MusicProvider,
   bilibiliProvider?: MusicProvider,
+  _appleMusicService?: AppleMusicPlaylistService,
 ): Router {
   const router = Router();
 
@@ -739,13 +746,16 @@ export function createPlayerRouter(
         if (wasIdle) {
           queue.playAt(queue.size() - 1);
           bot.getPlayer().resetFailures();
-          await bot.resolveAndPlay(queue.current()!);
+          const ok = await bot.resolveAndPlay(queue.current()!);
           const currentName = queue.current()?.name || song.name || 'Unknown';
-          return { message: `Now playing: ${currentName} - ${song.artist || 'Unknown'}` };
+          if (!ok) {
+            return { ok: false, message: `无法播放「${currentName}」（区域/版权限制）` };
+          }
+          return { ok: true, message: `正在播放：${currentName} - ${song.artist || 'Unknown'}` };
         }
 
         bot.preAnalyzeNextTrack?.();
-        return { message: `Added to queue: ${song.name || 'Unknown'} - ${song.artist || 'Unknown'}` };
+        return { ok: true, message: `已加入队列：${song.name || 'Unknown'} - ${song.artist || 'Unknown'}` };
       });
       res.json(body);
     } catch (err) {
@@ -790,6 +800,111 @@ export function createPlayerRouter(
       res.status(500).json({ error: (err as Error).message });
     }
   });
+
+  // ─── Apple Music playlist & single-track cross-platform playback ──────
+
+  router.post(
+    "/:botId/applemusic/play-playlist",
+    authorize({ capability: "player.control", guestFlag: "playCollection" }),
+    async (req, res) => {
+      try {
+        const bot = (req as any).bot;
+        const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+        if (!rawUrl || !parseAppleMusicPlaylistUrl(rawUrl)) {
+          res.status(400).json({ error: "请提供有效的 Apple Music 歌单链接" });
+          return;
+        }
+        const mode: "replace" | "append" = req.body?.mode === "append" ? "append" : "replace";
+        const result = await bot.importAppleMusicPlaylist(
+          rawUrl,
+          mode,
+          requesterName(req),
+          requesterId(req),
+        );
+        res.json({
+          ok: result.ok,
+          message: result.message,
+          playlistName: result.playlistName,
+          totalCount: result.totalCount,
+          matchedCount: result.matchedCount,
+          unmatchedCount: result.unmatchedCount,
+          backgroundPending: result.backgroundPending,
+          breakdown: result.breakdown,
+        });
+      } catch (err) {
+        if (err instanceof AppleMusicParseError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        logger.error({ err }, "Apple Music play-playlist failed");
+        res.status(502).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  const authAppleTrackPlay = authorize({ capability: "player.control", guestFlag: "playNow" });
+  const authAppleTrackNext = authorize({ capability: "player.control", guestFlag: "playNext" });
+  const authAppleTrackAdd = authorize({ capability: "player.queue", guestFlag: "addToQueue" });
+
+  router.post(
+    "/:botId/applemusic/play-track",
+    (req, res, next) => {
+      const action = req.body?.action;
+      if (action === "play") {
+        authAppleTrackPlay(req, res, next);
+      } else if (action === "playNext") {
+        authAppleTrackNext(req, res, next);
+      } else if (action === "add") {
+        authAppleTrackAdd(req, res, next);
+      } else {
+        res.status(400).json({ error: "action must be one of: play, playNext, add" });
+      }
+    },
+    async (req, res) => {
+      try {
+        const bot = (req as any).bot;
+        const action = req.body.action as "play" | "playNext" | "add";
+        const rawTrack = req.body?.track;
+        if (
+          !rawTrack ||
+          typeof rawTrack !== "object" ||
+          typeof rawTrack.name !== "string" ||
+          !rawTrack.name.trim()
+        ) {
+          res.status(400).json({ error: "track object with name is required" });
+          return;
+        }
+        const track: AppleMusicTrack = {
+          id: typeof rawTrack.id === "string" && rawTrack.id.trim() ? rawTrack.id.trim() : "am-track",
+          name: rawTrack.name.trim(),
+          artist: typeof rawTrack.artist === "string" ? rawTrack.artist.trim() : "",
+          album: typeof rawTrack.album === "string" ? rawTrack.album.trim() : "",
+          duration:
+            typeof rawTrack.duration === "number" && Number.isFinite(rawTrack.duration) && rawTrack.duration >= 0
+              ? Math.round(rawTrack.duration)
+              : 0,
+          coverUrl: typeof rawTrack.coverUrl === "string" ? rawTrack.coverUrl : "",
+          ...(typeof rawTrack.isrc === "string" && rawTrack.isrc.trim()
+            ? { isrc: rawTrack.isrc.trim() }
+            : {}),
+        };
+        const result = await bot.matchAndPlayAppleMusicTrack(
+          track,
+          action,
+          requesterName(req),
+          requesterId(req),
+        );
+        res.json({
+          ok: result.ok,
+          message: result.message,
+          song: result.matchedSong ?? null,
+        });
+      } catch (err) {
+        logger.error({ err }, "Apple Music play-track failed");
+        res.status(500).json({ error: (err as Error).message });
+      }
+    },
+  );
 
   // --- Profile config endpoints ---
 

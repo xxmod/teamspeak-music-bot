@@ -1,4 +1,8 @@
 import axios from "axios";
+export {
+  parseAppleMusicPlaylistUrl,
+  type AppleMusicPlaylistRef,
+} from "../music/applemusic/types.js";
 
 /**
  * Parsing helpers for picking an EXACT song in a !play / !add / !playnext query,

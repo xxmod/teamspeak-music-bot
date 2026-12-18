@@ -890,4 +890,47 @@ describe("loadConfig error handling", () => {
       secretKey: "",
     });
   });
+
+  it("defaults appleMusic config and sanitizes matchOrder, proxyUrl, and mediaUserToken", () => {
+    expect(getDefaultConfig().appleMusic).toEqual({
+      matchOrder: ["netease", "qq", "kugou"],
+      proxyUrl: "",
+      mediaUserToken: "",
+    });
+
+    const dir = makeTmpDir();
+    const p = join(dir, "am-sanitize.json");
+    writeFileSync(
+      p,
+      JSON.stringify({
+        appleMusic: {
+          matchOrder: ["qq", "bogus", "qq", "kugou", 123],
+          proxyUrl: "  http://127.0.0.1:42251  ",
+          mediaUserToken: "  secret-token  ",
+        },
+      }),
+    );
+    expect(loadConfig(p).appleMusic).toEqual({
+      matchOrder: ["qq", "kugou"],
+      proxyUrl: "http://127.0.0.1:42251",
+      mediaUserToken: "secret-token",
+    });
+
+    const badProxy = join(dir, "am-bad-proxy.json");
+    writeFileSync(
+      badProxy,
+      JSON.stringify({
+        appleMusic: {
+          matchOrder: ["invalid-only"],
+          proxyUrl: "socks5://127.0.0.1:1080",
+          mediaUserToken: 999,
+        },
+      }),
+    );
+    expect(loadConfig(badProxy).appleMusic).toEqual({
+      matchOrder: ["netease", "qq", "kugou"],
+      proxyUrl: "",
+      mediaUserToken: "",
+    });
+  });
 });

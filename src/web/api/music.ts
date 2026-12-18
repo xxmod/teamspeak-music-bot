@@ -17,6 +17,11 @@ import type { BotDatabase } from "../../data/database.js";
 import { requirePermission } from "../middleware/requirePermission.js";
 import { requireNotGuest } from "../middleware/requireNotGuest.js";
 import { authorize } from "../middleware/authorize.js";
+import {
+  AppleMusicParseError,
+  parseAppleMusicPlaylistUrl,
+  type AppleMusicPlaylistService,
+} from "../../music/applemusic/index.js";
 
 /**
  * Body cap for a local upload. express.raw buffers the whole body in memory,
@@ -82,6 +87,7 @@ export function createMusicRouter(
   // it survives a restart (#125). Omitted by unit-test routers → no persistence.
   configPath?: string,
   db?: BotDatabase,
+  appleMusicService?: AppleMusicPlaylistService,
 ): Router {
   const router = Router();
   const youtubeProvider: MusicProvider = new YouTubeProvider();
@@ -992,6 +998,41 @@ export function createMusicRouter(
       }
     },
   );
+
+  // ─── Apple Music playlist parser (no Platform enum intrusion) ─────────
+  router.post("/applemusic/parse-playlist", async (req, res) => {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!rawUrl || !parseAppleMusicPlaylistUrl(rawUrl)) {
+      res.status(400).json({ error: "请提供有效的 Apple Music 歌单链接（music.apple.com/.../playlist/...）" });
+      return;
+    }
+    if (!appleMusicService) {
+      res.status(501).json({ error: "Apple Music 歌单解析服务未配置" });
+      return;
+    }
+    try {
+      const playlist = await appleMusicService.parsePlaylist(rawUrl);
+      res.json({
+        playlist: {
+          id: playlist.id,
+          name: playlist.name,
+          description: playlist.description,
+          coverUrl: playlist.coverUrl,
+          songCount: playlist.songCount,
+          storefront: playlist.storefront,
+          scope: playlist.scope,
+          tracks: playlist.tracks,
+        },
+      });
+    } catch (err) {
+      if (err instanceof AppleMusicParseError) {
+        res.status(err.statusCode).json({ error: err.message, code: err.code });
+        return;
+      }
+      logger.error({ err }, "Apple Music playlist parse failed");
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
 
   return router;
 }

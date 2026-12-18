@@ -282,6 +282,106 @@
       </div>
     </section>
 
+    <!-- Apple Music 歌单解析（跨平台匹配，不新增平台） -->
+    <section v-if="can('platform.auth')" class="settings-section">
+      <h2 class="section-title">Apple Music 歌单解析</h2>
+
+      <div class="account-card">
+        <div class="account-header">
+          <Icon icon="mdi:apple" class="account-icon apple-music-icon" />
+          <div class="account-info">
+            <div class="account-name">Apple Music 歌单链接解析</div>
+            <div class="account-status">
+              在搜索框或 TS 聊天（<code>!playlist</code>）粘贴 Apple Music 歌单链接，自动匹配国内音源播放
+            </div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>跨平台匹配优先级（未启用的音源将自动跳过）</label>
+          <div class="am-order-list">
+            <div
+              v-for="(plat, idx) in appleMusicForm.matchOrder"
+              :key="plat"
+              class="am-order-item"
+            >
+              <span class="am-order-rank">{{ idx + 1 }}</span>
+              <span class="am-order-label">{{ APPLE_MUSIC_PLATFORM_LABELS[plat] ?? plat }}</span>
+              <span v-if="!providerOn(plat)" class="am-order-disabled">未启用</span>
+              <div class="am-order-btns">
+                <button
+                  type="button"
+                  class="btn-sm"
+                  :disabled="idx === 0"
+                  title="上移"
+                  @click="moveAppleMusicOrder(idx, -1)"
+                >
+                  <Icon icon="mdi:arrow-up" />
+                </button>
+                <button
+                  type="button"
+                  class="btn-sm"
+                  :disabled="idx === appleMusicForm.matchOrder.length - 1"
+                  title="下移"
+                  @click="moveAppleMusicOrder(idx, 1)"
+                >
+                  <Icon icon="mdi:arrow-down" />
+                </button>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        <div class="form-group">
+          <label>HTTP 代理地址（可选，留空直连）</label>
+          <input
+            v-model="appleMusicForm.proxyUrl"
+            class="input"
+            autocomplete="off"
+            placeholder="例如 http://127.0.0.1:42251（留空则直接连接 Apple Music）"
+          />
+        </div>
+
+        <div class="form-group">
+          <label>
+            Media-User-Token（可选，仅私有资料库歌单需要）
+            <span class="spotify-secret-hint" :class="{ set: appleMusicHasToken }">
+              {{ appleMusicHasToken ? '已设置' : '未设置' }}
+            </span>
+          </label>
+          <div class="am-token-row">
+            <input
+              v-model="appleMusicForm.mediaUserToken"
+              class="input"
+              type="password"
+              autocomplete="off"
+              placeholder="留空表示不修改已保存的 Token（公开歌单无需填写）"
+            />
+            <button
+              v-if="appleMusicHasToken"
+              type="button"
+              class="btn-secondary"
+              :disabled="appleMusicSaving"
+              @click="clearAppleMusicToken"
+            >
+              清空
+            </button>
+          </div>
+        </div>
+
+        <div class="spotify-actions">
+          <button class="btn-secondary" :disabled="appleMusicTesting" @click="testAppleMusic">
+            {{ appleMusicTesting ? '测试中…' : '测试连接' }}
+          </button>
+          <button class="btn-primary" :disabled="appleMusicSaving" @click="saveAppleMusic">
+            {{ appleMusicSaving ? '保存中…' : '保存' }}
+          </button>
+        </div>
+
+        <p v-if="appleMusicMessage" class="spotify-message" :class="`tone-${appleMusicMessageTone}`">{{ appleMusicMessage }}</p>
+      </div>
+    </section>
+
     <!-- Music Account - QR Code Login (platform auth) requires platform.auth.
          Cards for sources disabled via enabledProviders are hidden. -->
     <section v-if="can('platform.auth') && (providerOn('netease') || providerOn('qq') || providerOn('bilibili') || providerOn('kugou'))" class="settings-section">
@@ -1751,6 +1851,130 @@ async function testJellyfin() {
   }
 }
 
+// --- Apple Music playlist parser settings ---
+type AppleMusicMatchPlatform = 'netease' | 'qq' | 'kugou';
+const APPLE_MUSIC_PLATFORM_LABELS: Record<AppleMusicMatchPlatform, string> = {
+  netease: '网易云音乐',
+  qq: 'QQ 音乐',
+  kugou: '酷狗音乐',
+};
+const appleMusicForm = reactive<{
+  matchOrder: AppleMusicMatchPlatform[];
+  proxyUrl: string;
+  mediaUserToken: string;
+}>({
+  matchOrder: ['netease', 'qq', 'kugou'],
+  proxyUrl: '',
+  mediaUserToken: '',
+});
+const appleMusicHasToken = ref(false);
+const appleMusicSaving = ref(false);
+const appleMusicTesting = ref(false);
+const appleMusicMessage = ref('');
+const appleMusicMessageTone = ref<'ok' | 'warn'>('ok');
+
+function applyAppleMusicConfig(am: any) {
+  if (!am || typeof am !== 'object') return;
+  if (Array.isArray(am.matchOrder) && am.matchOrder.length > 0) {
+    const valid = am.matchOrder.filter((p: unknown): p is AppleMusicMatchPlatform =>
+      p === 'netease' || p === 'qq' || p === 'kugou',
+    );
+    const missing = (['netease', 'qq', 'kugou'] as AppleMusicMatchPlatform[]).filter(
+      (p) => !valid.includes(p),
+    );
+    appleMusicForm.matchOrder = [...valid, ...missing];
+  }
+  appleMusicForm.proxyUrl = typeof am.proxyUrl === 'string' ? am.proxyUrl : '';
+  appleMusicForm.mediaUserToken = ''; // write-only: blank means unchanged
+  appleMusicHasToken.value = Boolean(am.hasMediaUserToken);
+}
+
+function moveAppleMusicOrder(index: number, delta: -1 | 1) {
+  const target = index + delta;
+  if (target < 0 || target >= appleMusicForm.matchOrder.length) return;
+  const list = [...appleMusicForm.matchOrder];
+  const [item] = list.splice(index, 1);
+  list.splice(target, 0, item);
+  appleMusicForm.matchOrder = list;
+}
+
+async function saveAppleMusic() {
+  appleMusicSaving.value = true;
+  appleMusicMessage.value = '';
+  try {
+    const res = await axios.post('/api/bot/settings', {
+      appleMusic: {
+        matchOrder: appleMusicForm.matchOrder,
+        proxyUrl: appleMusicForm.proxyUrl.trim(),
+        ...(appleMusicForm.mediaUserToken.trim()
+          ? { mediaUserToken: appleMusicForm.mediaUserToken.trim() }
+          : {}),
+      },
+    });
+    applyAppleMusicConfig(res.data?.appleMusic);
+    appleMusicMessageTone.value = 'ok';
+    appleMusicMessage.value = '已保存';
+  } catch (err: any) {
+    appleMusicMessageTone.value = 'warn';
+    appleMusicMessage.value =
+      err?.response?.data?.error ||
+      (err?.response?.status === 403
+        ? '没有权限修改设置（需要 bot.manage）'
+        : '保存失败，请稍后重试');
+  } finally {
+    appleMusicSaving.value = false;
+  }
+}
+
+async function clearAppleMusicToken() {
+  appleMusicSaving.value = true;
+  appleMusicMessage.value = '';
+  try {
+    const res = await axios.post('/api/bot/settings', {
+      appleMusic: {
+        clearMediaUserToken: true,
+      },
+    });
+    applyAppleMusicConfig(res.data?.appleMusic);
+    appleMusicMessageTone.value = 'ok';
+    appleMusicMessage.value = '已清空 Media-User-Token';
+  } catch (err: any) {
+    appleMusicMessageTone.value = 'warn';
+    appleMusicMessage.value = err?.response?.data?.error || '清空失败，请稍后重试';
+  } finally {
+    appleMusicSaving.value = false;
+  }
+}
+
+async function testAppleMusic() {
+  appleMusicTesting.value = true;
+  appleMusicMessage.value = '';
+  try {
+    const res = await axios.post('/api/auth/applemusic/test', {
+      proxyUrl: appleMusicForm.proxyUrl.trim(),
+      ...(appleMusicForm.mediaUserToken.trim()
+        ? { mediaUserToken: appleMusicForm.mediaUserToken.trim() }
+        : {}),
+    });
+    if (res.data?.ok) {
+      appleMusicMessageTone.value = 'ok';
+      appleMusicMessage.value = res.data.message || '连接成功';
+    } else {
+      appleMusicMessageTone.value = 'warn';
+      appleMusicMessage.value = res.data?.error || '连接失败';
+    }
+  } catch (err: any) {
+    appleMusicMessageTone.value = 'warn';
+    appleMusicMessage.value =
+      err?.response?.data?.error ||
+      (err?.response?.status === 403
+        ? '没有权限执行测试（需要 platform.auth）'
+        : '测试请求失败，请稍后重试');
+  } finally {
+    appleMusicTesting.value = false;
+  }
+}
+
 // QR state
 interface QrState {
   loading: boolean;
@@ -2151,6 +2375,7 @@ async function loadIdleTimeout() {
     applyAdminGroupsFromServer(res.data.adminGroups);
     applySpotifyConfig(res.data.spotify);
     applyJellyfinConfig(res.data.jellyfin);
+    applyAppleMusicConfig(res.data.appleMusic);
     if (Array.isArray(res.data.enabledProviders)) {
       enabledProviders.value = res.data.enabledProviders;
       jellyfinEnabledForm.value = res.data.enabledProviders.includes('jellyfin');
@@ -3941,4 +4166,60 @@ onUnmounted(() => {
 .change-pw-form .input { width: 100%; }
 .change-pw-form button { align-self: flex-start; }
 .user-success { color: #4caf7a; font-size: 13px; margin: 4px 0 0; }
+
+// --- Apple Music settings card ---
+.apple-music-icon {
+  color: #fa233b;
+}
+.am-order-list {
+  display: flex;
+  flex-direction: column;
+  gap: 6px;
+}
+.am-order-item {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  background: var(--bg-secondary);
+  border: 1px solid var(--border-color);
+}
+.am-order-rank {
+  width: 20px;
+  height: 20px;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  border-radius: 50%;
+  background: rgba(51, 94, 234, 0.14);
+  color: var(--color-primary);
+  font-size: 12px;
+  font-weight: 600;
+}
+.am-order-label {
+  font-size: 13px;
+  color: var(--text-primary);
+  font-weight: 500;
+}
+.am-order-disabled {
+  font-size: 11px;
+  padding: 1px 6px;
+  border-radius: 4px;
+  background: rgba(150, 150, 150, 0.18);
+  color: var(--text-tertiary);
+}
+.am-order-btns {
+  margin-left: auto;
+  display: inline-flex;
+  gap: 6px;
+}
+.am-token-row {
+  display: flex;
+  gap: 8px;
+  align-items: center;
+  .input {
+    flex: 1;
+  }
+}
 </style>

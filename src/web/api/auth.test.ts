@@ -161,3 +161,63 @@ describe("auth router /cookie endpoints", () => {
     expect(cookieStore.delete).not.toHaveBeenCalled();
   });
 });
+
+describe("auth router POST /applemusic/test", () => {
+  it("tests connection with candidate or unmasked stored proxy and enforces platform.auth", async () => {
+    const testConnection = vi.fn().mockResolvedValue({
+      ok: true,
+      anonymousTokenOk: true,
+      message: "Apple Music 公开歌单解析连通正常",
+    });
+    const config = {
+      appleMusic: {
+        matchOrder: ["netease", "qq", "kugou"],
+        proxyUrl: "http://alice:realSecret@127.0.0.1:42251",
+        mediaUserToken: "stored-token",
+      },
+    } as any;
+
+    const mount = (user: any) => {
+      const app = express();
+      app.use(express.json());
+      app.use((req, _res, next) => {
+        (req as any).user = user;
+        next();
+      });
+      app.use(
+        "/api/auth",
+        createAuthRouter(
+          { platform: "netease" } as any,
+          { platform: "qq" } as any,
+          { platform: "bilibili" } as any,
+          pino({ level: "silent" }),
+          undefined,
+          undefined,
+          undefined,
+          undefined,
+          config,
+          { testConnection },
+        ),
+      );
+      return app;
+    };
+
+    // Unauthorized member gets 403
+    const denied = await request(mount({ role: "member", capabilities: new Set([]) }))
+      .post("/api/auth/applemusic/test")
+      .send({});
+    expect(denied.status).toBe(403);
+
+    // Passing masked proxy restores real stored proxy for testConnection
+    const ok = await request(mount({ role: "admin" }))
+      .post("/api/auth/applemusic/test")
+      .send({ proxyUrl: "http://alice:***@127.0.0.1:42251" });
+    expect(ok.status).toBe(200);
+    expect(ok.body.ok).toBe(true);
+    expect(testConnection).toHaveBeenCalledWith(
+      expect.objectContaining({
+        proxyUrl: "http://alice:realSecret@127.0.0.1:42251",
+      }),
+    );
+  });
+});

@@ -37,6 +37,7 @@ export class PlayQueue {
   private playedIndices = new Set<number>();
   private history: number[] = [];
   private forwardStack: number[] = [];
+  private clearGeneration = 0;
   private static readonly HISTORY_LIMIT = 50;
 
   private pushHistory(idx: number): void {
@@ -139,11 +140,17 @@ export class PlayQueue {
   }
 
   clear(): void {
+    this.clearGeneration++;
     this.songs = [];
     this.currentIndex = -1;
     this.playedIndices.clear();
     this.history = [];
     this.forwardStack = [];
+  }
+
+  /** Monotonically increasing generation bumped on clear() and restore(). */
+  getClearGeneration(): number {
+    return this.clearGeneration;
   }
 
   play(): QueuedSong | null {
@@ -381,6 +388,7 @@ export class PlayQueue {
    * restored index (an out-of-range index degrades to -1 = "nothing current").
    */
   restore(s: QueueSnapshot): void {
+    this.clearGeneration++;
     this.songs = s.songs.map((song) => ({ ...song }));
     this.mode = s.mode;
     this.currentIndex =

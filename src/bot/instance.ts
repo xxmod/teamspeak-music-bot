@@ -19,9 +19,15 @@ import {
   parseSongRef,
   parseSelectionIndex,
   parsePlaylistRef,
+  parseAppleMusicPlaylistUrl,
   findShareShortLink,
   resolveShareLink,
 } from "./song-ref.js";
+import type {
+  AppleMusicPlaylistService,
+  AppleMusicTrack,
+} from "../music/applemusic/index.js";
+import type { AppleMusicMatchPlatform } from "../data/config.js";
 import { splitTextIntoChunks } from "./text-chunk.js";
 import type { Logger } from "../logger.js";
 import { SHARED_QUEUE_OWNER, type BotDatabase, type ProfileConfig, type StoredSong } from "../data/database.js";
@@ -116,6 +122,7 @@ export interface BotInstanceOptions {
   kugouProvider?: MusicProvider;
   spotifyProvider?: MusicProvider;
   jellyfinProvider?: MusicProvider;
+  appleMusicService?: AppleMusicPlaylistService;
   database: BotDatabase;
   config: BotConfig;
   logger: Logger;
@@ -138,6 +145,42 @@ export interface BotInstanceOptions {
     callbackPort: number;
     oauth?: SpotifyOAuth;
   }) => SpotifyController;
+}
+
+export interface AppleMusicImportResult {
+  ok: boolean;
+  message: string;
+  playlistName: string;
+  totalCount: number;
+  matchedCount: number;
+  unmatchedCount: number;
+  backgroundPending: number;
+  breakdown: Record<AppleMusicMatchPlatform, number>;
+}
+
+export interface AppleMusicTrackActionResult {
+  ok: boolean;
+  message: string;
+  matchedSong?: Song;
+}
+
+const APPLE_MUSIC_SYNC_THRESHOLD = 15;
+const APPLE_MUSIC_BG_CONCURRENCY = 3;
+const APPLE_MUSIC_BG_BATCH_DELAY_MS = 150;
+const APPLE_MUSIC_PLATFORM_LABELS: Record<AppleMusicMatchPlatform, string> = {
+  netease: "网易云",
+  qq: "QQ",
+  kugou: "酷狗",
+};
+
+function formatAppleMusicBreakdown(breakdown: Record<AppleMusicMatchPlatform, number>): string {
+  const parts: string[] = [];
+  for (const p of ["netease", "qq", "kugou"] as const) {
+    if (breakdown[p] > 0) {
+      parts.push(`${APPLE_MUSIC_PLATFORM_LABELS[p]} ${breakdown[p]}`);
+    }
+  }
+  return parts.join(" / ");
 }
 
 export interface BotStatus {
@@ -179,6 +222,7 @@ export class BotInstance extends EventEmitter {
   private kugouProvider: MusicProvider;
   private spotifyProvider: MusicProvider;
   private jellyfinProvider: MusicProvider;
+  private appleMusicService?: AppleMusicPlaylistService;
   private database: BotDatabase;
   private config: BotConfig;
   private logger: Logger;
@@ -228,6 +272,7 @@ export class BotInstance extends EventEmitter {
     this.kugouProvider = options.kugouProvider ?? options.neteaseProvider;
     this.spotifyProvider = options.spotifyProvider ?? options.neteaseProvider;
     this.jellyfinProvider = options.jellyfinProvider ?? options.neteaseProvider;
+    this.appleMusicService = options.appleMusicService;
     this.database = options.database;
     this.config = options.config;
     this.logger = options.logger.child({ botId: this.id });
@@ -1844,6 +1889,22 @@ export class BotInstance extends EventEmitter {
   private async cmdPlaylist(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return "Usage: !playlist <playlist name, ID or link>";
 
+    // Apple Music 歌单链接优先拦截（不新增 applemusic 平台，跨平台匹配为真实国内平台曲目）
+    if (parseAppleMusicPlaylistUrl(cmd.args)) {
+      try {
+        const res = await this.importAppleMusicPlaylist(
+          cmd.args,
+          "replace",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
+
     // A playlist link (#160) names its own platform, so it wins over flags.
     // App share short links are followed one hop to the real URL first.
     let ref = parsePlaylistRef(cmd.args);
@@ -1909,6 +1970,365 @@ export class BotInstance extends EventEmitter {
     this.sweepLocalAudio("queue_replaced");
     this.emit("stateChange");
     return `Loaded ${songs.length} songs. Now playing: ${first?.name ?? "unknown"}`;
+  }
+
+  /**
+   * Parse an Apple Music playlist URL and import its tracks by cross-platform
+   * matching into NetEase / QQ / Kugou songs.
+   *
+   * - First playable track starts immediately (~1-3s).
+   * - Short playlists (<= 15 tracks) complete synchronously.
+   * - Large playlists (> 15 tracks) match the remaining tracks in controlled
+   *   background batches (concurrency 3 + slight throttle), guarded by
+   *   `PlayQueue.getClearGeneration()` and `lifecycleGeneration` so `!stop`,
+   *   `!clear`, queue replacement, or disconnect immediately aborts background work.
+   */
+  async importAppleMusicPlaylist(
+    url: string,
+    mode: "replace" | "append" = "replace",
+    requesterName?: string,
+    requesterId?: string,
+    options?: { notifyChatOnFinish?: boolean; batchDelayMs?: number },
+  ): Promise<AppleMusicImportResult> {
+    const emptyBreakdown = (): Record<AppleMusicMatchPlatform, number> => ({
+      netease: 0,
+      qq: 0,
+      kugou: 0,
+    });
+
+    if (!this.appleMusicService) {
+      return {
+        ok: false,
+        message: "Apple Music 歌单解析服务未启用",
+        playlistName: "",
+        totalCount: 0,
+        matchedCount: 0,
+        unmatchedCount: 0,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
+    if (!this.connected) {
+      return {
+        ok: false,
+        message: "Bot is not connected to TeamSpeak",
+        playlistName: "",
+        totalCount: 0,
+        matchedCount: 0,
+        unmatchedCount: 0,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
+    const playlist = await this.appleMusicService.parsePlaylist(url);
+    const tracks = playlist.tracks;
+    if (tracks.length === 0) {
+      return {
+        ok: false,
+        message: `Apple Music 歌单「${playlist.name}」为空`,
+        playlistName: playlist.name,
+        totalCount: 0,
+        matchedCount: 0,
+        unmatchedCount: 0,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
+    const breakdown = emptyBreakdown();
+    let firstMatch: Awaited<ReturnType<AppleMusicPlaylistService["matchTrack"]>> = null;
+    let firstIndex = -1;
+
+    // Locate the first playable track before mutating the queue so an unmatchable
+    // playlist never destroys the user's currently playing queue.
+    for (let i = 0; i < tracks.length; i++) {
+      if (!this.connected) {
+        return {
+          ok: false,
+          message: "Bot disconnected while matching playlist",
+          playlistName: playlist.name,
+          totalCount: tracks.length,
+          matchedCount: 0,
+          unmatchedCount: i,
+          backgroundPending: 0,
+          breakdown,
+        };
+      }
+      const matched = await this.appleMusicService
+        .matchTrack(tracks[i], { verifyPlayable: true })
+        .catch(() => null);
+      if (matched) {
+        firstMatch = matched;
+        firstIndex = i;
+        break;
+      }
+    }
+
+    if (!firstMatch) {
+      return {
+        ok: false,
+        message: `Apple Music 歌单「${playlist.name}」（共 ${tracks.length} 首）未能在已启用平台找到可播放曲目`,
+        playlistName: playlist.name,
+        totalCount: tracks.length,
+        matchedCount: 0,
+        unmatchedCount: tracks.length,
+        backgroundPending: 0,
+        breakdown,
+      };
+    }
+
+    breakdown[firstMatch.platform]++;
+    let matchedCount = 1;
+    let unmatchedCount = firstIndex;
+
+    let clearGen = 0;
+    const lifeGen = this.lifecycleGeneration;
+
+    await this.runExclusive(async () => {
+      const firstSong = this.withRequester(
+        { ...firstMatch!.song },
+        requesterName,
+        requesterId,
+      );
+      if (mode === "replace") {
+        this.finishCurrentPlayingTrack?.(false);
+        this.player.stop();
+        this.player.resetFailures();
+        this.queue.clear();
+        this.disableFmMode();
+        clearGen = this.queue.getClearGeneration();
+        this.queue.add(firstSong);
+        const first = this.queue.play();
+        if (first) await this.resolveAndPlay(first);
+        this.sweepLocalAudio("queue_replaced");
+        this.emit("stateChange");
+      } else {
+        clearGen = this.queue.getClearGeneration();
+        const wasIdle = this.player.getState() === "idle";
+        const insertIdx = this.queue.size();
+        this.queue.add(firstSong);
+        if (wasIdle) {
+          this.queue.playAt(insertIdx);
+          this.player.resetFailures();
+          await this.resolveAndPlay(this.queue.current()!);
+        } else {
+          this.preAnalyzeNextTrack();
+        }
+        this.emit("stateChange");
+      }
+    });
+
+    const remainingTracks = tracks.slice(firstIndex + 1);
+    const isStillValid = () =>
+      this.connected &&
+      this.lifecycleGeneration === lifeGen &&
+      this.queue.getClearGeneration() === clearGen;
+
+    const batchDelayMs = options?.batchDelayMs ?? APPLE_MUSIC_BG_BATCH_DELAY_MS;
+    const service = this.appleMusicService;
+
+    const processRemaining = async (throttle: boolean): Promise<boolean> => {
+      for (let i = 0; i < remainingTracks.length; i += APPLE_MUSIC_BG_CONCURRENCY) {
+        if (!isStillValid()) return false;
+        const batch = remainingTracks.slice(i, i + APPLE_MUSIC_BG_CONCURRENCY);
+        const results = await Promise.all(
+          batch.map((t) => service.matchTrack(t, { verifyPlayable: false }).catch(() => null)),
+        );
+        if (!isStillValid()) return false;
+
+        let addedInBatch = 0;
+        for (const res of results) {
+          if (res) {
+            breakdown[res.platform]++;
+            matchedCount++;
+            addedInBatch++;
+            this.queue.add(
+              this.withRequester({ ...res.song }, requesterName, requesterId),
+            );
+          } else {
+            unmatchedCount++;
+          }
+        }
+
+        if (addedInBatch > 0) {
+          this.emit("stateChange");
+        }
+
+        if (
+          throttle &&
+          batchDelayMs > 0 &&
+          i + APPLE_MUSIC_BG_CONCURRENCY < remainingTracks.length
+        ) {
+          await new Promise<void>((resolve) => setTimeout(resolve, batchDelayMs));
+        }
+      }
+      return isStillValid();
+    };
+
+    // Short playlists (<= 15 tracks): finish synchronously and return full stats.
+    if (tracks.length <= APPLE_MUSIC_SYNC_THRESHOLD) {
+      await processRemaining(false);
+      this.preAnalyzeNextTrack();
+      const summaryParts = formatAppleMusicBreakdown(breakdown);
+      const unmatchedSuffix = unmatchedCount > 0 ? `，未匹配 ${unmatchedCount} 首` : "";
+      const summary =
+        mode === "replace"
+          ? `Apple Music 歌单「${playlist.name}」匹配完成：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}，正在播放：${firstMatch.song.name}`
+          : `Apple Music 歌单「${playlist.name}」已追加：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}`;
+
+      return {
+        ok: true,
+        message: summary,
+        playlistName: playlist.name,
+        totalCount: tracks.length,
+        matchedCount,
+        unmatchedCount,
+        backgroundPending: 0,
+        breakdown,
+      };
+    }
+
+    // Long playlists (> 15 tracks): continue matching remaining tracks in background.
+    void (async () => {
+      try {
+        const completed = await processRemaining(true);
+        if (!completed) {
+          this.logger.info(
+            { playlistName: playlist.name, matchedCount, totalCount: tracks.length },
+            "Apple Music background playlist matching aborted (queue cleared or bot disconnected)",
+          );
+          return;
+        }
+        this.preAnalyzeNextTrack();
+        const summaryParts = formatAppleMusicBreakdown(breakdown);
+        const unmatchedSuffix = unmatchedCount > 0 ? `，未匹配 ${unmatchedCount} 首` : "";
+        const finishMsg = `Apple Music 歌单「${playlist.name}」匹配完成：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}`;
+        this.logger.info(
+          { playlistName: playlist.name, matchedCount, unmatchedCount, breakdown },
+          "Apple Music background playlist matching completed",
+        );
+        if (options?.notifyChatOnFinish && this.connected) {
+          await this.tsClient.sendTextMessage(finishMsg).catch((err) => {
+            this.logger.warn({ err }, "Failed to send Apple Music summary to TS chat");
+          });
+        }
+      } catch (err) {
+        this.logger.warn({ err, playlistName: playlist.name }, "Apple Music background matching error");
+      }
+    })();
+
+    const immediateMsg =
+      mode === "replace"
+        ? `已开播 Apple Music 歌单「${playlist.name}」首曲：${firstMatch.song.name} - ${firstMatch.song.artist}（共 ${tracks.length} 首，其余 ${remainingTracks.length} 首正在后台匹配入队...）`
+        : `已开始追加 Apple Music 歌单「${playlist.name}」（共 ${tracks.length} 首，已入队 1 首，其余 ${remainingTracks.length} 首正在后台匹配...）`;
+
+    return {
+      ok: true,
+      message: immediateMsg,
+      playlistName: playlist.name,
+      totalCount: tracks.length,
+      matchedCount,
+      unmatchedCount,
+      backgroundPending: remainingTracks.length,
+      breakdown,
+    };
+  }
+
+  /**
+   * Match a single Apple Music track on demand and execute play / playNext / add.
+   */
+  async matchAndPlayAppleMusicTrack(
+    track: AppleMusicTrack,
+    action: "play" | "playNext" | "add",
+    requesterName?: string,
+    requesterId?: string,
+  ): Promise<AppleMusicTrackActionResult> {
+    if (!this.appleMusicService) {
+      return { ok: false, message: "Apple Music 歌单解析服务未启用" };
+    }
+    if (!this.connected) {
+      return { ok: false, message: "Bot is not connected to TeamSpeak" };
+    }
+
+    const matched = await this.appleMusicService.matchTrack(track, { verifyPlayable: true });
+    if (!matched) {
+      return {
+        ok: false,
+        message: `未能在已启用平台找到可播放曲目：${track.name} - ${track.artist}`,
+      };
+    }
+
+    const platformLabel = APPLE_MUSIC_PLATFORM_LABELS[matched.platform];
+    const song = matched.song;
+
+    return this.runExclusive(async () => {
+      if (action === "play") {
+        const songToPlay = { ...song };
+        const ok = await this.playSingleSong(songToPlay, requesterName, requesterId);
+        return {
+          ok,
+          matchedSong: song,
+          message: ok
+            ? `已匹配 [${platformLabel}] 正在播放：${song.name} - ${song.artist}`
+            : `已匹配 [${platformLabel}] 但无法播放：${song.name}`,
+        };
+      }
+
+      if (action === "playNext") {
+        const wasIdle = this.player.getState() === "idle";
+        const insertedAt =
+          this.queue.getCurrentIndex() < 0
+            ? this.queue.size()
+            : this.queue.getCurrentIndex() + 1;
+        this.queue.addNext(this.withRequester({ ...song }, requesterName, requesterId));
+        if (wasIdle) {
+          this.queue.playAt(insertedAt);
+          this.player.resetFailures();
+          const ok = await this.resolveAndPlay(this.queue.current()!);
+          this.emit("stateChange");
+          return {
+            ok,
+            matchedSong: song,
+            message: ok
+              ? `已匹配 [${platformLabel}] 正在播放：${song.name} - ${song.artist}`
+              : `已匹配 [${platformLabel}] 但无法播放：${song.name}`,
+          };
+        }
+        this.emit("stateChange");
+        this.preAnalyzeNextTrack();
+        return {
+          ok: true,
+          matchedSong: song,
+          message: `已匹配 [${platformLabel}] 加入下一首：${song.name} - ${song.artist}`,
+        };
+      }
+
+      // action === "add"
+      const wasIdle = this.player.getState() === "idle";
+      this.queue.add(this.withRequester({ ...song }, requesterName, requesterId));
+      if (wasIdle) {
+        this.queue.playAt(this.queue.size() - 1);
+        this.player.resetFailures();
+        const ok = await this.resolveAndPlay(this.queue.current()!);
+        this.emit("stateChange");
+        return {
+          ok,
+          matchedSong: song,
+          message: ok
+            ? `已匹配 [${platformLabel}] 正在播放：${song.name} - ${song.artist}`
+            : `已匹配 [${platformLabel}] 但无法播放：${song.name}`,
+        };
+      }
+      this.emit("stateChange");
+      this.preAnalyzeNextTrack();
+      return {
+        ok: true,
+        matchedSong: song,
+        message: `已匹配 [${platformLabel}] 加入队列：${song.name} - ${song.artist}`,
+      };
+    });
   }
 
   private async cmdAlbum(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {

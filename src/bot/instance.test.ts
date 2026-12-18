@@ -2411,3 +2411,245 @@ describe("BotInstance.resolveAndPlay — VIP trial prefix handling", () => {
   });
 });
 
+describe("BotInstance Apple Music playlist import & background cancellation", () => {
+  function makeAmBotContext(service: {
+    parsePlaylist: any;
+    matchTrack: any;
+  }) {
+    const queue = new PlayQueue();
+    let playerState: "idle" | "playing" = "idle";
+    const sentChatMessages: string[] = [];
+
+    const ctx: any = {
+      connected: true,
+      lifecycleGeneration: 0,
+      playGate: Promise.resolve(),
+      queue,
+      appleMusicService: service,
+      isFmMode: false,
+      fmProvider: null,
+      fmRequesterName: undefined,
+      fmCookieOverride: undefined,
+      currentSourceIsSpotify: false,
+      currentPlayingTrack: null,
+      spotifyController: { stop: vi.fn() },
+      jellyfinReporter: null,
+      profileManager: { onSongChange: vi.fn(async () => {}) },
+      tsClient: {
+        sendTextMessage: vi.fn(async (msg: string) => {
+          sentChatMessages.push(msg);
+        }),
+      },
+      player: {
+        getState: vi.fn(() => playerState),
+        stop: vi.fn(() => {
+          playerState = "idle";
+        }),
+        resetFailures: vi.fn(),
+      },
+      logger: { info: vi.fn(), warn: vi.fn(), debug: vi.fn(), error: vi.fn() },
+      config: { commandPrefix: "!", playKeepsQueue: false },
+      emit: vi.fn(),
+      finishCurrentPlayingTrack: vi.fn(),
+      disableFmMode: (BotInstance.prototype as any).disableFmMode,
+      withRequester: (BotInstance.prototype as any).withRequester,
+      sweepLocalAudio: vi.fn(),
+      preAnalyzeNextTrack: vi.fn(),
+      runExclusive: BotInstance.prototype.runExclusive,
+      resolveAndPlay: vi.fn(async () => {
+        playerState = "playing";
+        return true;
+      }),
+      playSingleSong: BotInstance.prototype.playSingleSong,
+      importAppleMusicPlaylist: BotInstance.prototype.importAppleMusicPlaylist,
+      matchAndPlayAppleMusicTrack: BotInstance.prototype.matchAndPlayAppleMusicTrack,
+      cmdPlaylist: (BotInstance.prototype as any).cmdPlaylist,
+      cmdStop: (BotInstance.prototype as any).cmdStop,
+      cmdClear: (BotInstance.prototype as any).cmdClear,
+      isSameSong: (BotInstance.prototype as any).isSameSong,
+    };
+
+    return { ctx, queue, sentChatMessages };
+  }
+
+  it("handles !playlist <AM link> synchronously for short playlists (<= 15 tracks)", async () => {
+    const tracks = Array.from({ length: 3 }, (_, i) => ({
+      id: `am-${i + 1}`,
+      name: `Song ${i + 1}`,
+      artist: "周杰伦",
+      album: "专辑",
+      duration: 210,
+      coverUrl: "",
+    }));
+    const service = {
+      parsePlaylist: vi.fn(async () => ({
+        id: "pl.u-short",
+        name: "短歌单",
+        description: "",
+        coverUrl: "",
+        songCount: 3,
+        storefront: "cn",
+        scope: "catalog",
+        tracks,
+      })),
+      matchTrack: vi.fn(async (t: any) => ({
+        song: {
+          id: `n-${t.id}`,
+          name: t.name,
+          artist: t.artist,
+          album: t.album,
+          duration: t.duration,
+          coverUrl: "",
+          platform: "netease",
+        },
+        platform: "netease",
+        score: 95,
+        isTrial: false,
+      })),
+    };
+
+    const { ctx, queue } = makeAmBotContext(service);
+    const cmd = parseCommand("!playlist https://music.apple.com/cn/playlist/test/pl.u-short", "!")!;
+    const reply = await ctx.cmdPlaylist(cmd, "alice", "u1");
+
+    expect(reply).toContain("短歌单");
+    expect(reply).toContain("成功 3/3 首");
+    expect(queue.size()).toBe(3);
+    expect(queue.current()?.id).toBe("n-am-1");
+    expect(ctx.resolveAndPlay).toHaveBeenCalledTimes(1);
+    expect(service.matchTrack).toHaveBeenNthCalledWith(1, tracks[0], { verifyPlayable: true });
+    expect(service.matchTrack).toHaveBeenNthCalledWith(2, tracks[1], { verifyPlayable: false });
+  });
+
+  it("starts first track immediately and finishes >15 tracks in background with TS chat summary", async () => {
+    const tracks = Array.from({ length: 18 }, (_, i) => ({
+      id: `am-${i + 1}`,
+      name: `Track ${i + 1}`,
+      artist: "陈奕迅",
+      album: "专辑",
+      duration: 220,
+      coverUrl: "",
+    }));
+
+    const service = {
+      parsePlaylist: vi.fn(async () => ({
+        id: "pl.u-long",
+        name: "大歌单",
+        description: "",
+        coverUrl: "",
+        songCount: 18,
+        storefront: "cn",
+        scope: "catalog",
+        tracks,
+      })),
+      matchTrack: vi.fn(async (t: any) => ({
+        song: {
+          id: `q-${t.id}`,
+          name: t.name,
+          artist: t.artist,
+          album: t.album,
+          duration: t.duration,
+          coverUrl: "",
+          platform: "qq",
+        },
+        platform: "qq",
+        score: 90,
+        isTrial: false,
+      })),
+    };
+
+    const { ctx, queue, sentChatMessages } = makeAmBotContext(service);
+    const res = await ctx.importAppleMusicPlaylist(
+      "https://music.apple.com/cn/playlist/big/pl.u-long",
+      "replace",
+      "bob",
+      "u2",
+      { notifyChatOnFinish: true, batchDelayMs: 5 },
+    );
+
+    expect(res.ok).toBe(true);
+    expect(res.backgroundPending).toBe(17);
+    expect(queue.current()?.id).toBe("q-am-1");
+
+    // Wait for background matching batches to complete
+    await vi.waitFor(() => {
+      expect(queue.size()).toBe(18);
+      expect(sentChatMessages).toHaveLength(1);
+    });
+    expect(sentChatMessages[0]).toContain("成功 18/18 首");
+    expect(sentChatMessages[0]).toContain("QQ 18");
+  });
+
+  it("immediately aborts background matching when !stop clears the queue (no queue pollution)", async () => {
+    const tracks = Array.from({ length: 20 }, (_, i) => ({
+      id: `am-${i + 1}`,
+      name: `Track ${i + 1}`,
+      artist: "周杰伦",
+      album: "专辑",
+      duration: 200,
+      coverUrl: "",
+    }));
+
+    const batchGate = deferred<void>();
+    let bgCalls = 0;
+
+    const service = {
+      parsePlaylist: vi.fn(async () => ({
+        id: "pl.u-abort",
+        name: "待中止歌单",
+        description: "",
+        coverUrl: "",
+        songCount: 20,
+        storefront: "cn",
+        scope: "catalog",
+        tracks,
+      })),
+      matchTrack: vi.fn(async (t: any, opts: { verifyPlayable?: boolean }) => {
+        if (!opts?.verifyPlayable) {
+          bgCalls++;
+          await batchGate.promise;
+        }
+        return {
+          song: {
+            id: `n-${t.id}`,
+            name: t.name,
+            artist: t.artist,
+            album: t.album,
+            duration: t.duration,
+            coverUrl: "",
+            platform: "netease",
+          },
+          platform: "netease",
+          score: 92,
+          isTrial: false,
+        };
+      }),
+    };
+
+    const { ctx, queue, sentChatMessages } = makeAmBotContext(service);
+    const res = await ctx.importAppleMusicPlaylist(
+      "https://music.apple.com/cn/playlist/abort/pl.u-abort",
+      "replace",
+      "carol",
+      "u3",
+      { notifyChatOnFinish: true, batchDelayMs: 5 },
+    );
+    expect(res.ok).toBe(true);
+    expect(queue.size()).toBe(1);
+
+    // Wait for first background batch to enter matchTrack, then execute !stop
+    await vi.waitFor(() => expect(bgCalls).toBe(3));
+    ctx.cmdStop();
+    expect(queue.size()).toBe(0);
+
+    // Release pending background batch — clearGeneration changed so nothing may be added
+    batchGate.resolve();
+    await new Promise((r) => setTimeout(r, 30));
+
+    expect(queue.size()).toBe(0);
+    expect(sentChatMessages).toHaveLength(0);
+    // Remaining batches were never started after abort
+    expect(bgCalls).toBe(3);
+  });
+});
+

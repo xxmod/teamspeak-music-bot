@@ -15,6 +15,7 @@ import type { ServerProtocol } from "../ts-protocol/client.js";
 import type { AvatarStore } from "../data/avatars.js";
 import type { PermissionStore } from "../data/permissions.js";
 import type { SpotifyOAuth } from "../music/spotify/spotify-oauth.js";
+import type { AppleMusicPlaylistService } from "../music/applemusic/index.js";
 import { ManagedVoiceClientRegistry } from "./managed-voice-clients.js";
 
 /**
@@ -82,6 +83,7 @@ export class BotManager extends EventEmitter {
   private kugouProvider: MusicProvider;
   private spotifyProvider: MusicProvider;
   private jellyfinProvider: MusicProvider;
+  private readonly appleMusicService?: AppleMusicPlaylistService;
   private spotifyDataDir: string;
   private readonly spotifyOAuth?: SpotifyOAuth;
   private database: BotDatabase;
@@ -106,7 +108,8 @@ export class BotManager extends EventEmitter {
     spotifyProvider?: MusicProvider,
     spotifyDataDir?: string,
     spotifyOAuth?: SpotifyOAuth,
-    jellyfinProvider?: MusicProvider
+    jellyfinProvider?: MusicProvider,
+    appleMusicService?: AppleMusicPlaylistService
   ) {
     super();
     this.neteaseProvider = neteaseProvider;
@@ -117,6 +120,7 @@ export class BotManager extends EventEmitter {
     this.kugouProvider = kugouProvider ?? neteaseProvider;
     this.spotifyProvider = spotifyProvider ?? neteaseProvider;
     this.jellyfinProvider = jellyfinProvider ?? neteaseProvider;
+    this.appleMusicService = appleMusicService;
     this.spotifyDataDir = spotifyDataDir ?? path.join(process.cwd(), "data", "spotify");
     this.spotifyOAuth = spotifyOAuth;
     // Let the local provider see which uploads are still referenced by any
@@ -159,6 +163,7 @@ export class BotManager extends EventEmitter {
       kugouProvider: this.kugouProvider,
       spotifyProvider: this.spotifyProvider,
       jellyfinProvider: this.jellyfinProvider,
+      appleMusicService: this.appleMusicService,
       database: this.database,
       config: this.config,
       logger: this.logger,
@@ -304,6 +309,7 @@ export class BotManager extends EventEmitter {
         kugouProvider: this.kugouProvider,
         spotifyProvider: this.spotifyProvider,
         jellyfinProvider: this.jellyfinProvider,
+        appleMusicService: this.appleMusicService,
         database: this.database,
         config: this.config,
         logger: this.logger,
@@ -363,6 +369,7 @@ export class BotManager extends EventEmitter {
         kugouProvider: this.kugouProvider,
         spotifyProvider: this.spotifyProvider,
         jellyfinProvider: this.jellyfinProvider,
+        appleMusicService: this.appleMusicService,
         database: this.database,
         config: this.config,
         logger: this.logger,

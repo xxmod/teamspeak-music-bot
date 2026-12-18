@@ -781,4 +781,21 @@ describe("PlayQueue", () => {
       expect(queue.next()?.id).toBe("vip");
     });
   });
+
+  describe("clearGeneration", () => {
+    it("increments on clear() and restore() but not on add/play/remove", () => {
+      expect(queue.getClearGeneration()).toBe(0);
+      queue.add(makeSong("a"));
+      queue.play();
+      queue.remove(0);
+      expect(queue.getClearGeneration()).toBe(0);
+
+      queue.clear();
+      expect(queue.getClearGeneration()).toBe(1);
+
+      const snap = queue.snapshot();
+      queue.restore(snap);
+      expect(queue.getClearGeneration()).toBe(2);
+    });
+  });
 });

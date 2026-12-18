@@ -11,7 +11,7 @@
           ref="searchInput"
           v-model="query"
           class="search-input"
-          placeholder="搜索歌曲、歌手、专辑..."
+          placeholder="搜索歌曲、歌手、专辑，或粘贴 Apple Music 歌单链接..."
           @focus="historyOpen = true"
           @blur="historyOpen = false"
           @keyup.enter="doSearch"
@@ -78,6 +78,111 @@
       </div>
       <div v-if="uploadMessage" class="upload-message" :class="uploadMessageType">{{ uploadMessage }}</div>
     </div>
+
+    <!-- Apple Music 歌单解析面板（零平台侵入，按需展示） -->
+    <section v-if="appleMusicLoading || appleMusicError || appleMusicPlaylist" class="am-panel">
+      <div v-if="appleMusicLoading" class="am-loading">
+        <Icon icon="mdi:loading" class="spin" />
+        正在解析 Apple Music 歌单...
+      </div>
+
+      <div v-else-if="appleMusicError" class="am-error-box">
+        <div class="am-error-text">
+          <Icon icon="mdi:alert-circle-outline" class="am-error-icon" />
+          <span>{{ appleMusicError }}</span>
+        </div>
+        <button class="am-close-btn" @click="closeAppleMusicPanel" title="关闭">
+          <Icon icon="mdi:close" />
+        </button>
+      </div>
+
+      <template v-else-if="appleMusicPlaylist">
+        <div class="am-header">
+          <CoverArt :url="appleMusicPlaylist.coverUrl" :size="120" :radius="12" :show-shadow="true" />
+          <div class="am-meta">
+            <div class="am-title-row">
+              <span class="am-pill">Apple Music 歌单</span>
+              <span v-if="appleMusicPlaylist.scope === 'library'" class="am-pill am-pill-private">资料库</span>
+              <button class="am-close-btn" @click="closeAppleMusicPanel" title="关闭面板">
+                <Icon icon="mdi:close" />
+              </button>
+            </div>
+            <h2 class="am-name">{{ appleMusicPlaylist.name }}</h2>
+            <p v-if="appleMusicPlaylist.description" class="am-desc">{{ appleMusicPlaylist.description }}</p>
+            <div class="am-stats">共 {{ appleMusicPlaylist.tracks.length }} 首 · 将自动匹配到已启用的国内音源播放</div>
+            <div class="am-actions">
+              <button
+                v-if="canPlayAppleCollection"
+                class="am-btn am-btn-primary"
+                :disabled="appleMusicImporting || appleMusicPlaylist.tracks.length === 0"
+                @click="importApplePlaylist('replace')"
+              >
+                <Icon :icon="appleMusicImportingMode === 'replace' ? 'mdi:loading' : 'mdi:play'" :class="{ spin: appleMusicImportingMode === 'replace' }" />
+                {{ appleMusicImportingMode === 'replace' ? '匹配开播中...' : '播放全部（自动匹配）' }}
+              </button>
+              <button
+                v-if="canPlayAppleCollection"
+                class="am-btn am-btn-secondary"
+                :disabled="appleMusicImporting || appleMusicPlaylist.tracks.length === 0"
+                @click="importApplePlaylist('append')"
+              >
+                <Icon :icon="appleMusicImportingMode === 'append' ? 'mdi:loading' : 'mdi:playlist-plus'" :class="{ spin: appleMusicImportingMode === 'append' }" />
+                {{ appleMusicImportingMode === 'append' ? '追加匹配中...' : '追加全部到队列' }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="appleMusicPlaylist.tracks.length === 0" class="am-empty">该歌单暂无曲目</div>
+        <div v-else class="am-track-list">
+          <div
+            v-for="(track, idx) in appleMusicPlaylist.tracks"
+            :key="`${track.id}-${idx}`"
+            class="am-track-row"
+          >
+            <span class="am-track-index">{{ idx + 1 }}</span>
+            <CoverArt :url="track.coverUrl" :size="42" :radius="6" />
+            <div class="am-track-info">
+              <div class="am-track-name">{{ track.name }}</div>
+              <div class="am-track-sub">
+                <span>{{ track.artist }}</span>
+                <span v-if="track.album" class="am-track-album"> · {{ track.album }}</span>
+              </div>
+            </div>
+            <span class="am-track-duration">{{ formatAmDuration(track.duration) }}</span>
+            <div class="am-track-actions">
+              <button
+                v-if="canPlayAppleTrack"
+                class="am-icon-btn"
+                :disabled="appleTrackBusyKey === `${track.id}-${idx}`"
+                title="匹配并播放"
+                @click="playAppleTrack(track, 'play', `${track.id}-${idx}`)"
+              >
+                <Icon :icon="appleTrackBusyKey === `${track.id}-${idx}` && appleTrackBusyAction === 'play' ? 'mdi:loading' : 'mdi:play'" :class="{ spin: appleTrackBusyKey === `${track.id}-${idx}` && appleTrackBusyAction === 'play' }" />
+              </button>
+              <button
+                v-if="canPlayNextAppleTrack"
+                class="am-icon-btn"
+                :disabled="appleTrackBusyKey === `${track.id}-${idx}`"
+                title="匹配并加入下一首"
+                @click="playAppleTrack(track, 'playNext', `${track.id}-${idx}`)"
+              >
+                <Icon :icon="appleTrackBusyKey === `${track.id}-${idx}` && appleTrackBusyAction === 'playNext' ? 'mdi:loading' : 'mdi:playlist-play'" :class="{ spin: appleTrackBusyKey === `${track.id}-${idx}` && appleTrackBusyAction === 'playNext' }" />
+              </button>
+              <button
+                v-if="canAddAppleTrack"
+                class="am-icon-btn"
+                :disabled="appleTrackBusyKey === `${track.id}-${idx}`"
+                title="匹配并加入队列"
+                @click="playAppleTrack(track, 'add', `${track.id}-${idx}`)"
+              >
+                <Icon :icon="appleTrackBusyKey === `${track.id}-${idx}` && appleTrackBusyAction === 'add' ? 'mdi:loading' : 'mdi:plus'" :class="{ spin: appleTrackBusyKey === `${track.id}-${idx}` && appleTrackBusyAction === 'add' }" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+    </section>
 
     <!-- 用户搜索后，始终展示音源栏以便随时切换音源 -->
     <template v-if="searched">
@@ -268,6 +373,7 @@ import { Icon } from '@iconify/vue';
 import axios from 'axios';
 import { usePlayerStore } from '../stores/player.js';
 import type { Song } from '../stores/player.js';
+import { useSession } from '../composables/useSession.js';
 import SongCard from '../components/SongCard.vue';
 import CoverArt from '../components/CoverArt.vue';
 import { mergeDedup, hasMore, nextOffset } from './searchPagination.js';
@@ -283,6 +389,7 @@ import {
 const PAGE_SIZE = 20;
 
 const store = usePlayerStore();
+const session = useSession();
 const route = useRoute();
 const router = useRouter();
 
@@ -309,6 +416,135 @@ const selectedSource = ref<SearchSource>(loadSource());
 interface Album { id: string; name: string; artist: string; coverUrl: string; songCount?: number; platform: string; }
 interface Playlist { id: string; name: string; coverUrl: string; songCount?: number; platform: string; }
 interface Artist { id: string; name: string; avatarUrl: string; platform: string; songCount?: number; albumCount?: number; }
+interface AppleMusicTrackItem { id: string; name: string; artist: string; album: string; duration: number; coverUrl: string; isrc?: string; }
+interface AppleMusicPlaylistPreview {
+  id: string;
+  name: string;
+  description: string;
+  coverUrl: string;
+  songCount: number;
+  storefront: string;
+  scope: 'catalog' | 'library';
+  tracks: AppleMusicTrackItem[];
+}
+
+const appleMusicUrl = ref('');
+const appleMusicLoading = ref(false);
+const appleMusicError = ref('');
+const appleMusicPlaylist = ref<AppleMusicPlaylistPreview | null>(null);
+const appleMusicImporting = ref(false);
+const appleMusicImportingMode = ref<'replace' | 'append' | null>(null);
+const appleTrackBusyKey = ref<string | null>(null);
+const appleTrackBusyAction = ref<'play' | 'playNext' | 'add' | null>(null);
+
+const canPlayAppleCollection = computed(
+  () => session.can('player.control') || session.guestCan('playCollection'),
+);
+const canPlayAppleTrack = computed(
+  () => session.can('player.control') || session.guestCan('playNow'),
+);
+const canPlayNextAppleTrack = computed(
+  () => session.can('player.control') || session.guestCan('playNext'),
+);
+const canAddAppleTrack = computed(
+  () => session.can('player.queue') || session.guestCan('addToQueue'),
+);
+
+function isAppleMusicPlaylistLink(input: string): boolean {
+  return /https?:\/\/(?:(?:beta|classical)\.)?music\.apple\.com\/(?:[a-z]{2}\/(?:playlist|library\/playlist)|library\/playlist)\//i.test(input);
+}
+
+function formatAmDuration(sec: number): string {
+  if (!sec || sec <= 0) return '--:--';
+  const m = Math.floor(sec / 60);
+  const s = Math.floor(sec % 60);
+  return `${m}:${String(s).padStart(2, '0')}`;
+}
+
+function closeAppleMusicPanel() {
+  appleMusicPlaylist.value = null;
+  appleMusicError.value = '';
+  appleMusicUrl.value = '';
+}
+
+async function parseAppleMusicLink(rawUrl: string) {
+  historyOpen.value = false;
+  appleMusicLoading.value = true;
+  appleMusicError.value = '';
+  appleMusicPlaylist.value = null;
+  appleMusicUrl.value = rawUrl;
+  try {
+    const res = await axios.post('/api/music/applemusic/parse-playlist', { url: rawUrl });
+    appleMusicPlaylist.value = res.data?.playlist ?? null;
+    if (!appleMusicPlaylist.value) {
+      appleMusicError.value = '未能解析出 Apple Music 歌单数据';
+    }
+  } catch (err: any) {
+    appleMusicError.value = err?.response?.data?.error || 'Apple Music 歌单解析失败，请稍后重试';
+  } finally {
+    appleMusicLoading.value = false;
+  }
+}
+
+async function importApplePlaylist(mode: 'replace' | 'append') {
+  if (!appleMusicUrl.value || appleMusicImporting.value) return;
+  const botId = await store.ensureActiveBot();
+  if (!botId) {
+    store.notify('请先连接一个音乐机器人', 'error');
+    return;
+  }
+  appleMusicImporting.value = true;
+  appleMusicImportingMode.value = mode;
+  store.notify(mode === 'replace' ? '正在匹配并播放 Apple Music 歌单...' : '正在匹配并追加 Apple Music 歌单...', 'info');
+  try {
+    const res = await axios.post(`/api/player/${botId}/applemusic/play-playlist`, {
+      url: appleMusicUrl.value,
+      mode,
+    });
+    const ok = res.data?.ok !== false;
+    store.notify(res.data?.message || (ok ? '已开始导入 Apple Music 歌单' : '导入失败'), ok ? 'success' : 'error');
+    if (ok) {
+      store.fetchQueue();
+    }
+  } catch (err: any) {
+    store.notify(err?.response?.data?.error || '导入 Apple Music 歌单失败', 'error');
+  } finally {
+    appleMusicImporting.value = false;
+    appleMusicImportingMode.value = null;
+  }
+}
+
+async function playAppleTrack(track: AppleMusicTrackItem, action: 'play' | 'playNext' | 'add', key: string) {
+  if (appleTrackBusyKey.value) return;
+  const botId = await store.ensureActiveBot();
+  if (!botId) {
+    store.notify('请先连接一个音乐机器人', 'error');
+    return;
+  }
+  appleTrackBusyKey.value = key;
+  appleTrackBusyAction.value = action;
+  const actionHint = action === 'play' ? '播放' : action === 'playNext' ? '加入下一首' : '加入队列';
+  store.notify(`正在匹配「${track.name}」并${actionHint}...`, 'info');
+  try {
+    const res = await axios.post(`/api/player/${botId}/applemusic/play-track`, {
+      track,
+      action,
+    });
+    const ok = res.data?.ok === true;
+    store.notify(res.data?.message || (ok ? `已${actionHint}：${track.name}` : '未找到可播放匹配曲目'), ok ? 'success' : 'error');
+    if (ok) {
+      store.fetchQueue();
+    }
+  } catch (err: any) {
+    const msg = err?.response?.status === 403
+      ? `没有权限${actionHint}`
+      : (err?.response?.data?.error || '单曲匹配失败');
+    store.notify(msg, 'error');
+  } finally {
+    appleTrackBusyKey.value = null;
+    appleTrackBusyAction.value = null;
+  }
+}
 
 const allSongs = ref<Song[]>([]);
 const allAlbums = ref<Album[]>([]);
@@ -514,7 +750,13 @@ async function fetchSource(source: SearchSource) {
 }
 
 async function doSearch() {
-  if (!query.value.trim()) return;
+  const trimmed = query.value.trim();
+  if (!trimmed) return;
+  if (isAppleMusicPlaylistLink(trimmed)) {
+    await parseAppleMusicLink(trimmed);
+    return;
+  }
+  closeAppleMusicPanel();
   recordHistory();
   searched.value = true;
   activeTab.value = 'songs';
@@ -1233,6 +1475,275 @@ onMounted(async () => {
   &:hover {
     color: #e74c3c;
     background: rgba(0, 0, 0, 0.7);
+  }
+}
+
+/* Apple Music 歌单解析面板 */
+.am-panel {
+  margin-bottom: 28px;
+  padding: 20px;
+  border-radius: var(--radius-md);
+  background: var(--bg-card);
+  border: 1px solid var(--border-color);
+}
+
+.am-loading {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  padding: 28px 0;
+  color: var(--text-secondary);
+  font-size: 14px;
+
+  .spin {
+    animation: load-more-spin 0.8s linear infinite;
+  }
+}
+
+.am-error-box {
+  display: flex;
+  align-items: flex-start;
+  justify-content: space-between;
+  gap: 12px;
+  color: #e74c3c;
+  font-size: 14px;
+}
+
+.am-error-text {
+  display: flex;
+  align-items: flex-start;
+  gap: 8px;
+  line-height: 1.5;
+}
+
+.am-error-icon {
+  flex-shrink: 0;
+  font-size: 18px;
+  margin-top: 2px;
+}
+
+.am-header {
+  display: flex;
+  gap: 20px;
+  align-items: flex-start;
+  margin-bottom: 18px;
+
+  @media (max-width: 640px) {
+    flex-direction: column;
+  }
+}
+
+.am-meta {
+  flex: 1;
+  min-width: 0;
+}
+
+.am-title-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 6px;
+}
+
+.am-pill {
+  display: inline-flex;
+  align-items: center;
+  padding: 2px 8px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: var(--fw-semi);
+  background: rgba(250, 35, 59, 0.14);
+  color: #fa233b;
+}
+
+.am-pill-private {
+  background: rgba(245, 158, 11, 0.15);
+  color: #f59e0b;
+}
+
+.am-close-btn {
+  margin-left: auto;
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 28px;
+  height: 28px;
+  border-radius: var(--radius-sm);
+  color: var(--text-tertiary);
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast);
+
+  &:hover {
+    color: var(--text-primary);
+    background: var(--bg-secondary);
+  }
+}
+
+.am-name {
+  margin: 0 0 6px;
+  font-size: 20px;
+  font-weight: var(--fw-bold, 700);
+  color: var(--text-primary);
+}
+
+.am-desc {
+  margin: 0 0 8px;
+  font-size: 13px;
+  color: var(--text-secondary);
+  line-height: 1.5;
+  display: -webkit-box;
+  -webkit-line-clamp: 2;
+  -webkit-box-orient: vertical;
+  overflow: hidden;
+}
+
+.am-stats {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  margin-bottom: 14px;
+}
+
+.am-actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
+.am-btn {
+  display: inline-flex;
+  align-items: center;
+  gap: 6px;
+  padding: 8px 16px;
+  border-radius: var(--radius-sm);
+  font-size: 13px;
+  font-family: inherit;
+  font-weight: var(--fw-semi);
+  cursor: pointer;
+  transition: opacity var(--transition-fast), background var(--transition-fast);
+
+  &:disabled {
+    cursor: not-allowed;
+    opacity: 0.6;
+  }
+
+  .spin {
+    animation: load-more-spin 0.8s linear infinite;
+  }
+}
+
+.am-btn-primary {
+  background: var(--color-primary);
+  color: #fff;
+}
+
+.am-btn-secondary {
+  background: var(--bg-secondary);
+  color: var(--text-primary);
+  border: 1px solid var(--border-color);
+}
+
+.am-empty {
+  text-align: center;
+  padding: 24px 0;
+  color: var(--text-tertiary);
+  font-size: 13px;
+}
+
+.am-track-list {
+  display: flex;
+  flex-direction: column;
+  gap: 4px;
+  max-height: 480px;
+  overflow-y: auto;
+  border-top: 1px solid var(--border-color);
+  padding-top: 12px;
+}
+
+.am-track-row {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+  padding: 8px 10px;
+  border-radius: var(--radius-sm);
+  transition: background var(--transition-fast);
+
+  &:hover {
+    background: var(--bg-secondary);
+  }
+}
+
+.am-track-index {
+  width: 26px;
+  text-align: right;
+  font-size: 12px;
+  color: var(--text-tertiary);
+  flex-shrink: 0;
+}
+
+.am-track-info {
+  flex: 1;
+  min-width: 0;
+}
+
+.am-track-name {
+  font-size: 14px;
+  font-weight: var(--fw-semi);
+  color: var(--text-primary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.am-track-sub {
+  font-size: 12px;
+  color: var(--text-secondary);
+  overflow: hidden;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.am-track-album {
+  color: var(--text-tertiary);
+}
+
+.am-track-duration {
+  font-size: 12px;
+  color: var(--text-tertiary);
+  font-variant-numeric: tabular-nums;
+  flex-shrink: 0;
+}
+
+.am-track-actions {
+  display: flex;
+  align-items: center;
+  gap: 4px;
+  flex-shrink: 0;
+}
+
+.am-icon-btn {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  width: 30px;
+  height: 30px;
+  border-radius: var(--radius-sm);
+  color: var(--text-secondary);
+  cursor: pointer;
+  transition: color var(--transition-fast), background var(--transition-fast);
+
+  &:hover:not(:disabled) {
+    color: var(--color-primary);
+    background: rgba(51, 94, 234, 0.12);
+  }
+
+  &:disabled {
+    opacity: 0.5;
+    cursor: not-allowed;
+  }
+
+  .spin {
+    animation: load-more-spin 0.8s linear infinite;
   }
 }
 </style>

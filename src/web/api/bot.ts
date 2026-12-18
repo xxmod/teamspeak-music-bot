@@ -8,16 +8,21 @@ import type {
   GateableProvider,
   MusicDownloadConfig,
   TurnstileConfig,
+  AppleMusicConfig,
 } from "../../data/config.js";
 import {
   saveConfig,
   GATEABLE_PROVIDERS,
   DEFAULT_MUSIC_DOWNLOAD_CONFIG,
   DEFAULT_TURNSTILE_CONFIG,
+  DEFAULT_APPLE_MUSIC_CONFIG,
   MUSIC_DOWNLOAD_MAX_CONCURRENT_MIN,
   MUSIC_DOWNLOAD_MAX_CONCURRENT_MAX,
   MUSIC_DOWNLOAD_RATE_LIMIT_MAX_KBPS,
+  sanitizeAppleMusicMatchOrder,
+  sanitizeAppleMusicProxyUrl,
 } from "../../data/config.js";
+import { maskProxyUrl } from "../../music/applemusic/http.js";
 import type { Logger } from "../../logger.js";
 import type { BotDatabase } from "../../data/database.js";
 import type { AvatarStore } from "../../data/avatars.js";
@@ -48,6 +53,7 @@ export function createBotRouter(
   // credential-relevant fields actually changed). Structural type =
   // JellyfinProvider.configure.
   jellyfinProvider?: { configure(cfg: JellyfinConfig): void },
+  appleMusicService?: { configure(cfg: AppleMusicConfig): void },
 ): Router {
   const router = Router();
 
@@ -92,6 +98,16 @@ export function createBotRouter(
     hasSecretKey: (config.turnstile?.secretKey ?? "").length > 0,
   });
 
+  // Masked Apple Music view: mediaUserToken is write-only and proxy password is masked.
+  const maskedAppleMusic = () => {
+    const am = config.appleMusic ?? DEFAULT_APPLE_MUSIC_CONFIG;
+    return {
+      matchOrder: sanitizeAppleMusicMatchOrder(am.matchOrder),
+      proxyUrl: maskProxyUrl(am.proxyUrl),
+      hasMediaUserToken: (am.mediaUserToken ?? "").length > 0,
+    };
+  };
+
   router.get("/", (req, res) => {
     const all = botManager.getAllBots().map((b) => b.getStatus());
     const u = req.user!;
@@ -121,6 +137,7 @@ export function createBotRouter(
       defaultPlatform: config.defaultPlatform,
       musicDownload: getMusicDownload(),
       turnstile: maskedTurnstile(),
+      appleMusic: maskedAppleMusic(),
     });
   });
 
@@ -158,6 +175,50 @@ export function createBotRouter(
         enabled: nextEnabled,
         siteKey: nextSiteKey,
         secretKey: nextSecretKey,
+      };
+    }
+
+    // Validate Apple Music candidate BEFORE mutating any config fields so an
+    // invalid proxyUrl leaves config untouched.
+    let nextAppleMusic: AppleMusicConfig | null = null;
+    const rawAm = req.body?.appleMusic;
+    if (rawAm !== undefined && rawAm !== null && typeof rawAm === "object" && !Array.isArray(rawAm)) {
+      const cur = config.appleMusic ?? DEFAULT_APPLE_MUSIC_CONFIG;
+      const nextOrder = Array.isArray(rawAm.matchOrder)
+        ? sanitizeAppleMusicMatchOrder(rawAm.matchOrder)
+        : sanitizeAppleMusicMatchOrder(cur.matchOrder);
+
+      let nextProxyUrl = cur.proxyUrl ?? "";
+      if (typeof rawAm.proxyUrl === "string") {
+        const trimmedProxy = rawAm.proxyUrl.trim();
+        if (!trimmedProxy) {
+          nextProxyUrl = "";
+        } else if (cur.proxyUrl && trimmedProxy === maskProxyUrl(cur.proxyUrl)) {
+          // Unmodified masked proxy URL echoed back from GET — preserve stored password.
+          nextProxyUrl = cur.proxyUrl;
+        } else {
+          const valid = sanitizeAppleMusicProxyUrl(trimmedProxy);
+          if (!valid) {
+            res.status(400).json({
+              error: "Apple Music 代理地址格式无效，请使用 http:// 或 https:// 开头",
+            });
+            return;
+          }
+          nextProxyUrl = valid;
+        }
+      }
+
+      let nextToken = cur.mediaUserToken ?? "";
+      if (rawAm.clearMediaUserToken === true) {
+        nextToken = "";
+      } else if (typeof rawAm.mediaUserToken === "string" && rawAm.mediaUserToken.trim().length > 0) {
+        nextToken = rawAm.mediaUserToken.trim();
+      }
+
+      nextAppleMusic = {
+        matchOrder: nextOrder,
+        proxyUrl: nextProxyUrl,
+        mediaUserToken: nextToken,
       };
     }
 
@@ -372,7 +433,15 @@ export function createBotRouter(
       config.turnstile = nextTurnstile;
     }
 
+    if (nextAppleMusic) {
+      config.appleMusic = nextAppleMusic;
+    }
+
     saveConfig(configPath, config);
+
+    if (nextAppleMusic) {
+      appleMusicService?.configure(config.appleMusic);
+    }
 
     // Hot-apply the (possibly re-pointed) Jellyfin connection to the live
     // provider — a Settings save must work without a restart.
@@ -424,6 +493,7 @@ export function createBotRouter(
       defaultPlatform: config.defaultPlatform,
       musicDownload: getMusicDownload(),
       turnstile: maskedTurnstile(),
+      appleMusic: maskedAppleMusic(),
     });
   });
 
