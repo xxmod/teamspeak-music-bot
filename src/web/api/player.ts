@@ -16,6 +16,11 @@ import {
   type AppleMusicPlaylistService,
   type AppleMusicTrack,
 } from "../../music/applemusic/index.js";
+import {
+  SpotifyParseError,
+  isSpotifyInput,
+  type SpotifyParsedTrack,
+} from "../../music/spotify/link-parser.js";
 
 /** Hard cap on how many tracks one "播放全部" request may queue — a safety net
  *  against a pathological catalogue (and against an upstream paging bug). */
@@ -62,7 +67,7 @@ export function createPlayerRouter(
   const queueSong = (song: Song) => song?.platform === "subsonic" ? subsonicQueueSong(song) : song;
 
   /** Platform names the bot resolves as-is; anything else means NetEase. */
-  const PASSTHROUGH = new Set(["bilibili", "qq", "youtube", "local", "kugou", "jellyfin", "subsonic"]);
+  const PASSTHROUGH = new Set(["bilibili", "qq", "youtube", "local", "kugou", "spotify", "jellyfin", "subsonic"]);
   const sharedProviderFor = (bot: any, platform: unknown): MusicProvider =>
     bot.getProviderFor(PASSTHROUGH.has(platform as string) ? platform : "netease");
   // Access check runs BEFORE the existence/resolver check so a member who is
@@ -129,6 +134,47 @@ export function createPlayerRouter(
       return started && playing
         ? { ok: true, message: `${loaded}，正在播放：${playing.name}` }
         : { ok: false, message: `${loaded}，但无法开始播放${reason ? `：${reason}` : "。"}` };
+    });
+  }
+
+  async function appendCollection(
+    bot: BotInstance,
+    songs: Song[],
+    platform: Song["platform"],
+    requestedBy: string | undefined,
+    requestedById: string | undefined,
+    totalCount: number,
+  ) {
+    return bot.runExclusive(async () => {
+      const queue = bot.getQueueManager();
+      const wasIdle = bot.getPlayer().getState() === "idle";
+      const startAt = queue.size();
+      for (const song of songs) {
+        queue.add({ ...song, platform, requestedBy, requestedById });
+      }
+      bot.emit("stateChange");
+
+      const added = songs.length < totalCount
+        ? `已追加 ${songs.length}/${totalCount} 首（其余无法播放）`
+        : `已追加 ${songs.length} 首到队列`;
+
+      if (wasIdle && queue.size() > startAt) {
+        const first = queue.playAt(startAt);
+        bot.getPlayer().resetFailures();
+        let failure: PlayFailure | undefined;
+        const capture = (reason: PlayFailure) => { failure = reason; };
+        let started = first ? await bot.resolveAndPlay(first, capture) : false;
+        if (first && !started && queue.current() === first) {
+          started = await bot.playNext(20, capture);
+        }
+        const playing = queue.current();
+        return started && playing
+          ? { ok: true, message: `${added}，正在播放：${playing.name}` }
+          : { ok: false, message: `${added}，但无法开始播放${failure?.message ? `：${failure.message}` : "。"}` };
+      }
+
+      bot.preAnalyzeNextTrack?.();
+      return { ok: true, message: added };
     });
   }
   /** Map API platform string to the corresponding command flag. */
@@ -386,7 +432,7 @@ export function createPlayerRouter(
   router.post("/:botId/playlist", authorize({ capability: "player.queue" }), async (req, res) => {
     try {
       const bot = (req as any).bot;
-      const { playlistId, platform } = req.body;
+      const { playlistId, platform, mode } = req.body;
       if (rejectDisabledSource(res, bot, platform)) return;
       const cmd = parseCommand(
         `!playlist ${platformFlag(platform)} ${platform === "subsonic" ? `id:${playlistId}` : playlistId}`.trim(),
@@ -404,7 +450,7 @@ export function createPlayerRouter(
   router.post("/:botId/play-playlist", authorize({ capability: "player.control", guestFlag: "playCollection" }), async (req, res) => {
     try {
       const bot: BotInstance = (req as any).bot;
-      const { playlistId, platform } = req.body;
+      const { playlistId, platform, mode } = req.body;
       if (rejectDisabledSource(res, bot, platform)) return;
       const provider = sharedProviderFor(bot, platform);
 
@@ -439,6 +485,10 @@ export function createPlayerRouter(
         return;
       }
 
+      if (mode === "append") {
+        res.json(await appendCollection(bot, queueable, provider.platform, requesterName(req), requesterId(req), totalCount));
+        return;
+      }
       res.json(await startCollection(bot, queueable, provider.platform, requesterName(req), requesterId(req), totalCount));
     } catch (err) {
       logger.error({ err }, "Play playlist failed");
@@ -827,6 +877,110 @@ export function createPlayerRouter(
         });
       } catch (err) {
         logger.error({ err }, "Apple Music play-track failed");
+        res.status(500).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  // ─── Spotify link & single-track playback (direct via librespot or cross-platform fallback) ───
+
+  router.post(
+    "/:botId/spotify/play-url",
+    authorize({ capability: "player.control", guestFlag: "playCollection" }),
+    async (req, res) => {
+      try {
+        const bot: BotInstance = (req as any).bot;
+        const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+        if (!rawUrl || !isSpotifyInput(rawUrl)) {
+          res.status(400).json({ error: "请提供有效的 Spotify 歌单、专辑或单曲链接" });
+          return;
+        }
+        const mode: "replace" | "append" = req.body?.mode === "append" ? "append" : "replace";
+        const result = await bot.importSpotifyResource(
+          rawUrl,
+          mode,
+          requesterName(req),
+          requesterId(req),
+        );
+        res.json({
+          ok: result.ok,
+          playbackMode: result.playbackMode,
+          resourceType: result.resourceType,
+          message: result.message,
+          playlistName: result.playlistName,
+          totalCount: result.totalCount,
+          matchedCount: result.matchedCount,
+          unmatchedCount: result.unmatchedCount,
+          backgroundPending: result.backgroundPending,
+          breakdown: result.breakdown,
+        });
+      } catch (err) {
+        if (err instanceof SpotifyParseError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        logger.error({ err }, "Spotify play-url failed");
+        res.status(502).json({ error: (err as Error).message });
+      }
+    },
+  );
+
+  router.post(
+    "/:botId/spotify/play-track",
+    (req, res, next) => {
+      const action = req.body?.action;
+      if (action === "play") {
+        authAppleTrackPlay(req, res, next);
+      } else if (action === "playNext") {
+        authAppleTrackNext(req, res, next);
+      } else if (action === "add") {
+        authAppleTrackAdd(req, res, next);
+      } else {
+        res.status(400).json({ error: "action must be one of: play, playNext, add" });
+      }
+    },
+    async (req, res) => {
+      try {
+        const bot: BotInstance = (req as any).bot;
+        const action = req.body.action as "play" | "playNext" | "add";
+        const rawTrack = req.body?.track;
+        if (
+          !rawTrack ||
+          typeof rawTrack !== "object" ||
+          typeof rawTrack.name !== "string" ||
+          !rawTrack.name.trim()
+        ) {
+          res.status(400).json({ error: "track object with name is required" });
+          return;
+        }
+        const track: SpotifyParsedTrack = {
+          id: typeof rawTrack.id === "string" && rawTrack.id.trim() ? rawTrack.id.trim() : "sp-track",
+          name: rawTrack.name.trim(),
+          artist: typeof rawTrack.artist === "string" ? rawTrack.artist.trim() : "",
+          album: typeof rawTrack.album === "string" ? rawTrack.album.trim() : "",
+          duration:
+            typeof rawTrack.duration === "number" && Number.isFinite(rawTrack.duration) && rawTrack.duration >= 0
+              ? Math.round(rawTrack.duration)
+              : 0,
+          coverUrl: typeof rawTrack.coverUrl === "string" ? rawTrack.coverUrl : "",
+          ...(typeof rawTrack.isrc === "string" && rawTrack.isrc.trim()
+            ? { isrc: rawTrack.isrc.trim() }
+            : {}),
+        };
+        const result = await bot.playSpotifyTrack(
+          track,
+          action,
+          requesterName(req),
+          requesterId(req),
+        );
+        res.json({
+          ok: result.ok,
+          playbackMode: result.playbackMode ?? "cross-platform",
+          message: result.message,
+          song: result.matchedSong ?? null,
+        });
+      } catch (err) {
+        logger.error({ err }, "Spotify play-track failed");
         res.status(500).json({ error: (err as Error).message });
       }
     },

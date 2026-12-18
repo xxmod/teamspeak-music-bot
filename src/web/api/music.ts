@@ -23,6 +23,19 @@ import {
   parseAppleMusicPlaylistUrl,
   type AppleMusicPlaylistService,
 } from "../../music/applemusic/index.js";
+import {
+  SpotifyLinkParser,
+  SpotifyParseError,
+  isSpotifyDirectPlaybackReady,
+  isSpotifyInput,
+} from "../../music/spotify/link-parser.js";
+import type { SpotifyProvider } from "../../music/spotify/provider.js";
+import {
+  parsePlaylistRef,
+  parseSongRef,
+  findShareShortLink,
+  resolveShareLink,
+} from "../../bot/song-ref.js";
 
 /**
  * Body cap for a local upload. express.raw buffers the whole body in memory,
@@ -90,9 +103,22 @@ export function createMusicRouter(
   db?: BotDatabase,
   appleMusicService?: AppleMusicPlaylistService,
   subsonicProvider?: MusicProvider & Pick<SubsonicProvider, "getCover" | "getLatestAlbums">,
+  spotifyOAuth?: { isAuthorized(): boolean },
+  spotifyLinkParser?: SpotifyLinkParser,
 ): Router {
   const router = Router();
   const youtubeProvider: MusicProvider = new YouTubeProvider();
+  const spotifyWebApi =
+    typeof (spotifyProvider as SpotifyProvider | undefined)?.getWebApi === "function"
+      ? (spotifyProvider as SpotifyProvider).getWebApi()
+      : undefined;
+  const resolvedSpotifyParser =
+    spotifyLinkParser ??
+    new SpotifyLinkParser({
+      webApi: spotifyWebApi,
+      getConfig: () => config?.spotify,
+      logger: logger.child({ component: "spotify-link-parser" }),
+    });
   const downloadManager = new DownloadManager(
     () => config?.musicDownload ?? DEFAULT_MUSIC_DOWNLOAD_CONFIG,
   );
@@ -1061,6 +1087,229 @@ export function createMusicRouter(
       }
     },
   );
+
+  // ─── Unified playlist URL parser (Apple Music + NetEase / QQ / Bilibili / YouTube / Kugou) ───
+  router.post("/playlist/parse-url", async (req, res) => {
+    const rawUrl = typeof req.body?.url === "string" ? req.body.url.trim() : "";
+    if (!rawUrl) {
+      res.status(400).json({ error: "请提供有效的歌单链接" });
+      return;
+    }
+
+    // 1) Apple Music playlist URL
+    if (parseAppleMusicPlaylistUrl(rawUrl)) {
+      if (!appleMusicService) {
+        res.status(501).json({ error: "Apple Music 歌单解析服务未配置" });
+        return;
+      }
+      try {
+        const playlist = await appleMusicService.parsePlaylist(rawUrl);
+        res.json({
+          kind: "applemusic",
+          url: rawUrl,
+          playlist: {
+            id: playlist.id,
+            name: playlist.name,
+            description: playlist.description,
+            coverUrl: playlist.coverUrl,
+            songCount: playlist.songCount,
+            storefront: playlist.storefront,
+            scope: playlist.scope,
+            tracks: playlist.tracks,
+          },
+        });
+        return;
+      } catch (err) {
+        if (err instanceof AppleMusicParseError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        logger.error({ err }, "Apple Music playlist parse failed");
+        res.status(502).json({ error: (err as Error).message });
+        return;
+      }
+    }
+
+    // 1.5) Spotify playlist / album / track URL (or spotify.link / spoti.fi short link)
+    if (isSpotifyInput(rawUrl)) {
+      try {
+        const resource = await resolvedSpotifyParser.parse(rawUrl);
+        const directPlayback = isSpotifyDirectPlaybackReady(config, spotifyOAuth);
+        res.json({
+          kind: "spotify",
+          url: resource.url,
+          directPlayback,
+          resourceType: resource.type,
+          source: resource.source,
+          playlist: {
+            id: resource.id,
+            name: resource.name,
+            description: resource.description,
+            coverUrl: resource.coverUrl,
+            songCount: resource.songCount,
+            truncated: resource.truncated === true,
+            tracks: resource.tracks,
+          },
+        });
+        return;
+      } catch (err) {
+        if (err instanceof SpotifyParseError) {
+          res.status(err.statusCode).json({ error: err.message, code: err.code });
+          return;
+        }
+        logger.error({ err }, "Spotify link parse failed");
+        res.status(502).json({ error: (err as Error).message });
+        return;
+      }
+    }
+
+    // 2) Native platform playlist URL or Bilibili video URL (direct or mobile share short link)
+    let resolvedUrl = rawUrl;
+    let ref = parsePlaylistRef(resolvedUrl);
+    let songRef = ref ? null : parseSongRef(resolvedUrl);
+    if (!ref && !(songRef && songRef.platform === "bilibili")) {
+      const shortLink = findShareShortLink(rawUrl);
+      if (shortLink) {
+        const target = await resolveShareLink(shortLink);
+        if (target) {
+          resolvedUrl = target;
+          ref = parsePlaylistRef(resolvedUrl);
+          songRef = ref ? null : parseSongRef(resolvedUrl);
+        }
+        if (!ref && !(songRef && songRef.platform === "bilibili")) {
+          res.status(400).json({ error: "无法解析该分享短链，请粘贴完整的视频或歌单链接" });
+          return;
+        }
+      }
+    }
+
+    // 2a) Bilibili video link / BV / av / b23.tv -> video preview (with all parts when multi-P)
+    if (!ref && songRef && songRef.platform === "bilibili") {
+      const provider = resolveProvider("bilibili", res);
+      if (!provider) return;
+      try {
+        const hasExplicitPage = /[?&]p=\d+/i.test(songRef.id);
+        const biliLike = provider as MusicProvider & {
+          getVideoParts?: (bvid: string) => Promise<{
+            bvid: string;
+            title: string;
+            coverUrl: string;
+            artist: string;
+            parts: Array<{ part: number; cid: number; title: string; duration: number }>;
+          } | null>;
+        };
+
+        if (!hasExplicitPage && typeof biliLike.getVideoParts === "function") {
+          const partsRes = await biliLike.getVideoParts(songRef.id);
+          if (partsRes && partsRes.parts.length > 0) {
+            const multi = partsRes.parts.length > 1;
+            const songs: Song[] = partsRes.parts.map((p) => ({
+              id: multi ? `${partsRes.bvid}?p=${p.part}` : partsRes.bvid,
+              name: multi
+                ? p.title && p.title !== partsRes.title
+                  ? `${partsRes.title} - P${p.part} ${p.title}`
+                  : `${partsRes.title} (P${p.part})`
+                : partsRes.title,
+              artist: partsRes.artist,
+              album: "",
+              duration: p.duration ?? 0,
+              coverUrl: partsRes.coverUrl,
+              platform: "bilibili",
+            }));
+            res.json({
+              kind: "native",
+              platform: "bilibili",
+              resourceType: "video",
+              playlist: {
+                id: partsRes.bvid,
+                name: partsRes.title || partsRes.bvid,
+                description: partsRes.artist ? `UP主：${partsRes.artist}` : "",
+                coverUrl: partsRes.coverUrl,
+                songCount: songs.length,
+                platform: "bilibili",
+                songs,
+              },
+            });
+            return;
+          }
+        }
+
+        const song = await provider.getSongDetail(songRef.id);
+        if (!song) {
+          res.status(404).json({ error: "未找到该 B 站视频（可能已删除或不可访问）" });
+          return;
+        }
+        const normalizedSong: Song = { ...song, platform: "bilibili" };
+        res.json({
+          kind: "native",
+          platform: "bilibili",
+          resourceType: "video",
+          playlist: {
+            id: normalizedSong.id,
+            name: normalizedSong.name || normalizedSong.id,
+            description: normalizedSong.artist ? `UP主：${normalizedSong.artist}` : "",
+            coverUrl: normalizedSong.coverUrl,
+            songCount: 1,
+            platform: "bilibili",
+            songs: [normalizedSong],
+          },
+        });
+        return;
+      } catch (err) {
+        logger.error({ err, videoId: songRef.id }, "Bilibili video URL parse failed");
+        res.status(502).json({ error: (err as Error).message });
+        return;
+      }
+    }
+
+    if (!ref) {
+      res.status(400).json({
+        error: "无法识别该链接（支持网易云、QQ音乐、Spotify、Apple Music、B站视频/收藏夹、YouTube、酷狗）",
+      });
+      return;
+    }
+
+    const provider = resolveProvider(ref.platform, res);
+    if (!provider) return;
+
+    try {
+      const userCookie = getUserCookieForPlatform(req, provider.platform);
+      const [detailRes, songsRes] = await Promise.allSettled([
+        provider.getPlaylistDetail
+          ? (provider as any).getPlaylistDetail(ref.id, userCookie)
+          : Promise.resolve(null),
+        (provider as any).getPlaylistSongs(ref.id, userCookie),
+      ]);
+
+      const detail = detailRes.status === "fulfilled" ? detailRes.value : null;
+      const songs: Song[] =
+        songsRes.status === "fulfilled" && Array.isArray(songsRes.value)
+          ? songsRes.value.map((s: Song) => ({ ...s, platform: provider.platform }))
+          : [];
+
+      if (!detail && songs.length === 0) {
+        res.status(404).json({ error: "歌单不存在、为空或当前账号无权访问" });
+        return;
+      }
+
+      res.json({
+        kind: "native",
+        platform: provider.platform,
+        playlist: {
+          id: ref.id,
+          name: detail?.name || "歌单",
+          description: detail?.description || "",
+          coverUrl: detail?.coverUrl || songs[0]?.coverUrl || "",
+          songCount: songs.length || detail?.songCount || 0,
+          platform: provider.platform,
+          songs,
+        },
+      });
+    } catch (err) {
+      logger.error({ err, platform: ref.platform, playlistId: ref.id }, "Native playlist URL parse failed");
+      res.status(502).json({ error: (err as Error).message });
+    }
+  });
 
   // ─── Apple Music playlist parser (no Platform enum intrusion) ─────────
   router.post("/applemusic/parse-playlist", async (req, res) => {

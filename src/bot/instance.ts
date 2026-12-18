@@ -22,6 +22,7 @@ import {
   parseSelectionIndex,
   parsePlaylistRef,
   parseAppleMusicPlaylistUrl,
+  isSpotifyInput,
   findShareShortLink,
   resolveShareLink,
 } from "./song-ref.js";
@@ -50,6 +51,12 @@ import {
   shouldResumeOnReturn,
 } from "./auto-pause.js";
 import { isSpotifyUri } from "../music/spotify/webapi.js";
+import type { SpotifyProvider } from "../music/spotify/provider.js";
+import {
+  SpotifyLinkParser,
+  type SpotifyParsedTrack,
+  type SpotifyResourceType,
+} from "../music/spotify/link-parser.js";
 import path from "node:path";
 import { SpotifyController } from "../music/spotify/controller.js";
 import type { SpotifyTrackEndedEvent } from "../music/spotify/backend.js";
@@ -148,6 +155,7 @@ export interface BotInstanceOptions {
   spotifyProvider?: MusicProvider;
   jellyfinProvider?: MusicProvider;
   appleMusicService?: AppleMusicPlaylistService;
+  spotifyLinkParser?: SpotifyLinkParser;
   subsonicProvider?: SubsonicProvider;
   database: BotDatabase;
   config: BotConfig;
@@ -188,6 +196,15 @@ export interface AppleMusicTrackActionResult {
   ok: boolean;
   message: string;
   matchedSong?: Song;
+}
+
+export interface SpotifyImportResult extends AppleMusicImportResult {
+  playbackMode: "direct" | "cross-platform";
+  resourceType?: SpotifyResourceType;
+}
+
+export interface SpotifyTrackActionResult extends AppleMusicTrackActionResult {
+  playbackMode?: "direct" | "cross-platform";
 }
 
 const APPLE_MUSIC_SYNC_THRESHOLD = 15;
@@ -265,6 +282,7 @@ export class BotInstance extends EventEmitter {
   private spotifyProvider: MusicProvider;
   private jellyfinProvider: MusicProvider;
   private appleMusicService?: AppleMusicPlaylistService;
+  private spotifyLinkParser: SpotifyLinkParser;
   private subsonicProvider?: SubsonicProvider;
   private subsonicSession?: symbol;
   private database: BotDatabase;
@@ -335,6 +353,17 @@ export class BotInstance extends EventEmitter {
     this.config = options.config;
     this.logger = options.logger.child({ botId: this.id });
     this.avatarStore = options.avatarStore;
+    const spotifyWebApi =
+      typeof (options.spotifyProvider as SpotifyProvider | undefined)?.getWebApi === "function"
+        ? (options.spotifyProvider as SpotifyProvider).getWebApi()
+        : undefined;
+    this.spotifyLinkParser =
+      options.spotifyLinkParser ??
+      new SpotifyLinkParser({
+        webApi: spotifyWebApi,
+        getConfig: () => this.config.spotify,
+        logger: this.logger.child({ component: "spotify-link-parser" }),
+      });
 
     this.tsClient = new TS3Client(options.tsOptions, this.logger);
     this.openProtocol = new OpenProtocolManager({
@@ -1700,8 +1729,17 @@ export class BotInstance extends EventEmitter {
       return { song };
     }
 
-    // 2) id/URL — fetch that exact song.
-    const ref = parseSongRef(args);
+    // 2) id/URL — fetch that exact song (also follow share short links like b23.tv).
+    let ref = parseSongRef(args);
+    if (!ref) {
+      const shortLink = findShareShortLink(args);
+      if (shortLink) {
+        const target = await resolveShareLink(shortLink);
+        if (target) {
+          ref = parseSongRef(target);
+        }
+      }
+    }
     if (ref) {
       if (ref.platform) this.assertProviderEnabled(ref.platform);
       const provider = ref.platform ? this.getProviderFor(ref.platform) : this.getProvider(cmd.flags);
@@ -1740,6 +1778,20 @@ export class BotInstance extends EventEmitter {
 
   private async cmdPlay(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return `Usage: ${this.config.commandPrefix}play <song name | #N | id <id> | URL>`;
+    if (isSpotifyInput(cmd.args)) {
+      try {
+        const res = await this.importSpotifyResource(
+          cmd.args,
+          "replace",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     const { song, error } = await this.resolvePlayQuery(cmd);
     if (error) return error;
     const song0 = song!;
@@ -1838,6 +1890,20 @@ export class BotInstance extends EventEmitter {
 
   private async cmdAdd(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return `Usage: ${this.config.commandPrefix}add <song name | #N | id <id> | URL>`;
+    if (isSpotifyInput(cmd.args)) {
+      try {
+        const res = await this.importSpotifyResource(
+          cmd.args,
+          "append",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     const { song, error } = await this.resolvePlayQuery(cmd);
     if (error) return error;
     const s = song!;
@@ -1864,6 +1930,24 @@ export class BotInstance extends EventEmitter {
 
   private async cmdPlayNext(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return `Usage: ${this.config.commandPrefix}playnext <song name | #N | id <id> | URL>`;
+    if (isSpotifyInput(cmd.args)) {
+      try {
+        const parsed = await this.spotifyLinkParser.parse(cmd.args);
+        if (parsed.type !== "track") {
+          return `Spotify ${parsed.type === "album" ? "专辑" : "歌单"}请使用 ${this.config.commandPrefix}playlist 或 ${this.config.commandPrefix}add 导入`;
+        }
+        if (parsed.tracks.length === 0) return "未能在该 Spotify 链接中解析出曲目";
+        const res = await this.playSpotifyTrack(
+          parsed.tracks[0],
+          "playNext",
+          requesterName,
+          requesterId,
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     const { song, error } = await this.resolvePlayQuery(cmd);
     if (error) return error;
     const s = song!;
@@ -2112,6 +2196,22 @@ export class BotInstance extends EventEmitter {
       }
     }
 
+    // Spotify 链接优先拦截（librespot 就绪时直接播放，否则自动降级跨平台匹配）
+    if (isSpotifyInput(cmd.args)) {
+      try {
+        const res = await this.importSpotifyResource(
+          cmd.args,
+          "replace",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
+
     // A playlist link (#160) names its own platform, so it wins over flags.
     // App share short links are followed one hop to the real URL first.
     let ref = parsePlaylistRef(cmd.args);
@@ -2231,12 +2331,59 @@ export class BotInstance extends EventEmitter {
     }
 
     const playlist = await this.appleMusicService.parsePlaylist(url);
-    const tracks = playlist.tracks;
+    return BotInstance.prototype.importCrossPlatformTracks.call(this, {
+      sourceLabel: "Apple Music 歌单",
+      collectionName: playlist.name,
+      tracks: playlist.tracks,
+      mode,
+      requesterName,
+      requesterId,
+      options,
+    });
+  }
+
+  private async importCrossPlatformTracks(params: {
+    sourceLabel: string;
+    collectionName: string;
+    tracks: AppleMusicTrack[];
+    mode: "replace" | "append";
+    requesterName?: string;
+    requesterId?: string;
+    options?: { notifyChatOnFinish?: boolean; batchDelayMs?: number };
+  }): Promise<AppleMusicImportResult> {
+    const {
+      sourceLabel,
+      collectionName,
+      tracks,
+      mode,
+      requesterName,
+      requesterId,
+      options,
+    } = params;
+    const emptyBreakdown = (): Record<AppleMusicMatchPlatform, number> => ({
+      netease: 0,
+      qq: 0,
+      kugou: 0,
+    });
+
+    if (!this.appleMusicService) {
+      return {
+        ok: false,
+        message: "跨平台匹配服务未启用",
+        playlistName: collectionName,
+        totalCount: tracks.length,
+        matchedCount: 0,
+        unmatchedCount: tracks.length,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
     if (tracks.length === 0) {
       return {
         ok: false,
-        message: `Apple Music 歌单「${playlist.name}」为空`,
-        playlistName: playlist.name,
+        message: `${sourceLabel}「${collectionName}」为空`,
+        playlistName: collectionName,
         totalCount: 0,
         matchedCount: 0,
         unmatchedCount: 0,
@@ -2250,13 +2397,13 @@ export class BotInstance extends EventEmitter {
     let firstIndex = -1;
 
     // Locate the first playable track before mutating the queue so an unmatchable
-    // playlist never destroys the user's currently playing queue.
+    // collection never destroys the user's currently playing queue.
     for (let i = 0; i < tracks.length; i++) {
       if (!this.connected) {
         return {
           ok: false,
           message: "Bot disconnected while matching playlist",
-          playlistName: playlist.name,
+          playlistName: collectionName,
           totalCount: tracks.length,
           matchedCount: 0,
           unmatchedCount: i,
@@ -2277,8 +2424,8 @@ export class BotInstance extends EventEmitter {
     if (!firstMatch) {
       return {
         ok: false,
-        message: `Apple Music 歌单「${playlist.name}」（共 ${tracks.length} 首）未能在已启用平台找到可播放曲目`,
-        playlistName: playlist.name,
+        message: `${sourceLabel}「${collectionName}」（共 ${tracks.length} 首）未能在已启用平台找到可播放曲目`,
+        playlistName: collectionName,
         totalCount: tracks.length,
         matchedCount: 0,
         unmatchedCount: tracks.length,
@@ -2383,13 +2530,13 @@ export class BotInstance extends EventEmitter {
       const unmatchedSuffix = unmatchedCount > 0 ? `，未匹配 ${unmatchedCount} 首` : "";
       const summary =
         mode === "replace"
-          ? `Apple Music 歌单「${playlist.name}」匹配完成：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}，正在播放：${firstMatch.song.name}`
-          : `Apple Music 歌单「${playlist.name}」已追加：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}`;
+          ? `${sourceLabel}「${collectionName}」匹配完成：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}，正在播放：${firstMatch.song.name}`
+          : `${sourceLabel}「${collectionName}」已追加：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}`;
 
       return {
         ok: true,
         message: summary,
-        playlistName: playlist.name,
+        playlistName: collectionName,
         totalCount: tracks.length,
         matchedCount,
         unmatchedCount,
@@ -2404,44 +2551,383 @@ export class BotInstance extends EventEmitter {
         const completed = await processRemaining(true);
         if (!completed) {
           this.logger.info(
-            { playlistName: playlist.name, matchedCount, totalCount: tracks.length },
-            "Apple Music background playlist matching aborted (queue cleared or bot disconnected)",
+            { sourceLabel, collectionName, matchedCount, totalCount: tracks.length },
+            "Cross-platform background playlist matching aborted (queue cleared or bot disconnected)",
           );
           return;
         }
         this.preAnalyzeNextTrack();
         const summaryParts = formatAppleMusicBreakdown(breakdown);
         const unmatchedSuffix = unmatchedCount > 0 ? `，未匹配 ${unmatchedCount} 首` : "";
-        const finishMsg = `Apple Music 歌单「${playlist.name}」匹配完成：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}`;
+        const finishMsg = `${sourceLabel}「${collectionName}」匹配完成：成功 ${matchedCount}/${tracks.length} 首${summaryParts ? `（${summaryParts}）` : ""}${unmatchedSuffix}`;
         this.logger.info(
-          { playlistName: playlist.name, matchedCount, unmatchedCount, breakdown },
-          "Apple Music background playlist matching completed",
+          { sourceLabel, collectionName, matchedCount, unmatchedCount, breakdown },
+          "Cross-platform background playlist matching completed",
         );
         if (options?.notifyChatOnFinish && this.connected) {
           await this.tsClient.sendTextMessage(finishMsg).catch((err) => {
-            this.logger.warn({ err }, "Failed to send Apple Music summary to TS chat");
+            this.logger.warn({ err }, "Failed to send cross-platform summary to TS chat");
           });
         }
       } catch (err) {
-        this.logger.warn({ err, playlistName: playlist.name }, "Apple Music background matching error");
+        this.logger.warn({ err, sourceLabel, collectionName }, "Cross-platform background matching error");
       }
     })();
 
     const immediateMsg =
       mode === "replace"
-        ? `已开播 Apple Music 歌单「${playlist.name}」首曲：${firstMatch.song.name} - ${firstMatch.song.artist}（共 ${tracks.length} 首，其余 ${remainingTracks.length} 首正在后台匹配入队...）`
-        : `已开始追加 Apple Music 歌单「${playlist.name}」（共 ${tracks.length} 首，已入队 1 首，其余 ${remainingTracks.length} 首正在后台匹配...）`;
+        ? `已开播${sourceLabel}「${collectionName}」首曲：${firstMatch.song.name} - ${firstMatch.song.artist}（共 ${tracks.length} 首，其余 ${remainingTracks.length} 首正在后台匹配入队...）`
+        : `已开始追加${sourceLabel}「${collectionName}」（共 ${tracks.length} 首，已入队 1 首，其余 ${remainingTracks.length} 首正在后台匹配...）`;
 
     return {
       ok: true,
       message: immediateMsg,
-      playlistName: playlist.name,
+      playlistName: collectionName,
       totalCount: tracks.length,
       matchedCount,
       unmatchedCount,
       backgroundPending: remainingTracks.length,
       breakdown,
     };
+  }
+
+  /**
+   * Parse a Spotify playlist / album / track URL and play it:
+   * - When Spotify (librespot) is genuinely ready (`isPlaybackReady()`), stream
+   *   directly as native `platform: "spotify"` tracks.
+   * - Otherwise, fall back seamlessly to the Apple Music cross-platform matching
+   *   route (NetEase / QQ / Kugou).
+   */
+  async importSpotifyResource(
+    rawUrl: string,
+    mode: "replace" | "append" = "replace",
+    requesterName?: string,
+    requesterId?: string,
+    options?: { notifyChatOnFinish?: boolean; batchDelayMs?: number },
+  ): Promise<SpotifyImportResult> {
+    const emptyBreakdown = (): Record<AppleMusicMatchPlatform, number> => ({
+      netease: 0,
+      qq: 0,
+      kugou: 0,
+    });
+
+    const directReady = this.spotifyController.isPlaybackReady();
+
+    if (!this.connected) {
+      return {
+        ok: false,
+        playbackMode: directReady ? "direct" : "cross-platform",
+        message: "Bot is not connected to TeamSpeak",
+        playlistName: "",
+        totalCount: 0,
+        matchedCount: 0,
+        unmatchedCount: 0,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
+    const resource = await this.spotifyLinkParser.parse(rawUrl);
+    const kindLabel =
+      resource.type === "album"
+        ? "Spotify 专辑"
+        : resource.type === "track"
+          ? "Spotify 单曲"
+          : "Spotify 歌单";
+
+    if (resource.tracks.length === 0) {
+      return {
+        ok: false,
+        playbackMode: directReady ? "direct" : "cross-platform",
+        resourceType: resource.type,
+        message: `${kindLabel}「${resource.name}」为空`,
+        playlistName: resource.name,
+        totalCount: 0,
+        matchedCount: 0,
+        unmatchedCount: 0,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
+    // Route A: Spotify (librespot) is genuinely ready -> direct native playback
+    if (directReady) {
+      const songs: Song[] = resource.tracks.map((t) => ({
+        id: t.id,
+        name: t.name,
+        artist: t.artist,
+        album: t.album,
+        duration: t.duration,
+        coverUrl: t.coverUrl,
+        platform: "spotify",
+      }));
+
+      if (resource.type === "track") {
+        const res = await this.playSpotifyTrack(
+          resource.tracks[0],
+          mode === "append" ? "add" : "play",
+          requesterName,
+          requesterId,
+        );
+        return {
+          ok: res.ok,
+          playbackMode: "direct",
+          resourceType: "track",
+          message: res.message,
+          playlistName: resource.name,
+          totalCount: 1,
+          matchedCount: res.ok ? 1 : 0,
+          unmatchedCount: res.ok ? 0 : 1,
+          backgroundPending: 0,
+          breakdown: emptyBreakdown(),
+        };
+      }
+
+      const playResult = await this.runExclusive(async () => {
+        if (mode === "replace") {
+          this.finishCurrentPlayingTrack?.(false);
+          this.player.stop();
+          this.player.resetFailures();
+          this.queue.clear();
+          this.disableFmMode();
+          for (const s of songs) {
+            this.queue.add(this.withRequester(s, requesterName, requesterId));
+          }
+          this.sweepLocalAudio("queue_replaced");
+          const qMode = this.queue.getMode();
+          const first =
+            qMode === "random" || qMode === "rloop"
+              ? this.queue.playAt(Math.floor(Math.random() * this.queue.size()))
+              : this.queue.play();
+          this.emit("stateChange");
+          let failure: PlayFailure | undefined;
+          let started = first
+            ? await this.resolveAndPlay(first, (f) => {
+                failure = f;
+              })
+            : false;
+          if (first && !started && this.queue.current() === first) {
+            started = await this.playNext(10, (f) => {
+              failure = f;
+            });
+          }
+          const playing = this.queue.current();
+          return started && playing
+            ? {
+                ok: true,
+                message: `${kindLabel}「${resource.name}」已加载 ${songs.length} 首（Spotify 直接播放），正在播放：${playing.name}`,
+              }
+            : {
+                ok: false,
+                message: `${kindLabel}「${resource.name}」已加载 ${songs.length} 首，但无法开始播放${failure?.message ? `：${failure.message}` : "。"}`,
+              };
+        }
+
+        // append
+        const wasIdle = this.player.getState() === "idle";
+        const startAt = this.queue.size();
+        for (const s of songs) {
+          this.queue.add(this.withRequester(s, requesterName, requesterId));
+        }
+        this.emit("stateChange");
+
+        if (wasIdle && this.queue.size() > startAt) {
+          const first = this.queue.playAt(startAt);
+          this.player.resetFailures();
+          let failure: PlayFailure | undefined;
+          let started = first
+            ? await this.resolveAndPlay(first, (f) => {
+                failure = f;
+              })
+            : false;
+          if (first && !started && this.queue.current() === first) {
+            started = await this.playNext(10, (f) => {
+              failure = f;
+            });
+          }
+          const playing = this.queue.current();
+          return started && playing
+            ? {
+                ok: true,
+                message: `已追加${kindLabel}「${resource.name}」${songs.length} 首（Spotify 直接播放），正在播放：${playing.name}`,
+              }
+            : {
+                ok: false,
+                message: `已追加${kindLabel}「${resource.name}」${songs.length} 首，但无法开始播放${failure?.message ? `：${failure.message}` : "。"}`,
+              };
+        }
+
+        return {
+          ok: true,
+          message: `已追加${kindLabel}「${resource.name}」${songs.length} 首到队列（Spotify 直接播放）`,
+        };
+      });
+
+      return {
+        ok: playResult.ok,
+        playbackMode: "direct",
+        resourceType: resource.type,
+        message: playResult.message,
+        playlistName: resource.name,
+        totalCount: songs.length,
+        matchedCount: songs.length,
+        unmatchedCount: 0,
+        backgroundPending: 0,
+        breakdown: emptyBreakdown(),
+      };
+    }
+
+    // Route B: Spotify (librespot) not ready -> Apple Music-style cross-platform matching
+    if (resource.type === "track") {
+      const res = await this.matchAndPlayAppleMusicTrack(
+        resource.tracks[0],
+        mode === "append" ? "add" : "play",
+        requesterName,
+        requesterId,
+      );
+      const breakdown = emptyBreakdown();
+      const matchedPlat = res.matchedSong?.platform;
+      if (res.ok && (matchedPlat === "netease" || matchedPlat === "qq" || matchedPlat === "kugou")) {
+        breakdown[matchedPlat] = 1;
+      }
+      return {
+        ok: res.ok,
+        playbackMode: "cross-platform",
+        resourceType: "track",
+        message: res.message,
+        playlistName: resource.name,
+        totalCount: 1,
+        matchedCount: res.ok ? 1 : 0,
+        unmatchedCount: res.ok ? 0 : 1,
+        backgroundPending: 0,
+        breakdown,
+      };
+    }
+
+    const crossRes = await BotInstance.prototype.importCrossPlatformTracks.call(this, {
+      sourceLabel: kindLabel,
+      collectionName: resource.name,
+      tracks: resource.tracks,
+      mode,
+      requesterName,
+      requesterId,
+      options,
+    });
+
+    return {
+      ...crossRes,
+      playbackMode: "cross-platform",
+      resourceType: resource.type,
+    };
+  }
+
+  /**
+   * Play / playNext / add a single parsed Spotify track:
+   * - Direct native playback when librespot is ready and track has a valid Spotify ID.
+   * - Cross-platform match fallback otherwise.
+   */
+  async playSpotifyTrack(
+    track: SpotifyParsedTrack,
+    action: "play" | "playNext" | "add",
+    requesterName?: string,
+    requesterId?: string,
+  ): Promise<SpotifyTrackActionResult> {
+    if (!this.connected) {
+      return { ok: false, message: "Bot is not connected to TeamSpeak" };
+    }
+
+    const canDirect =
+      this.spotifyController.isPlaybackReady() &&
+      /^[0-9A-Za-z]{16,32}$/.test(track.id ?? "");
+
+    if (!canDirect) {
+      const res = await this.matchAndPlayAppleMusicTrack(
+        track,
+        action,
+        requesterName,
+        requesterId,
+      );
+      return { ...res, playbackMode: "cross-platform" };
+    }
+
+    const song: Song = {
+      id: track.id,
+      name: track.name,
+      artist: track.artist,
+      album: track.album,
+      duration: track.duration,
+      coverUrl: track.coverUrl,
+      platform: "spotify",
+    };
+
+    return this.runExclusive(async () => {
+      if (action === "play") {
+        const ok = await this.playSingleSong({ ...song }, requesterName, requesterId);
+        return {
+          ok,
+          playbackMode: "direct" as const,
+          matchedSong: song,
+          message: ok
+            ? `正在播放 [Spotify]：${song.name} - ${song.artist}`
+            : `无法通过 Spotify 播放：${song.name}`,
+        };
+      }
+
+      if (action === "playNext") {
+        const wasIdle = this.player.getState() === "idle";
+        const insertedAt =
+          this.queue.getCurrentIndex() < 0
+            ? this.queue.size()
+            : this.queue.getCurrentIndex() + 1;
+        this.queue.addNext(this.withRequester({ ...song }, requesterName, requesterId));
+        if (wasIdle) {
+          this.queue.playAt(insertedAt);
+          this.player.resetFailures();
+          const ok = await this.resolveAndPlay(this.queue.current()!);
+          this.emit("stateChange");
+          return {
+            ok,
+            playbackMode: "direct" as const,
+            matchedSong: song,
+            message: ok
+              ? `正在播放 [Spotify]：${song.name} - ${song.artist}`
+              : `无法通过 Spotify 播放：${song.name}`,
+          };
+        }
+        this.emit("stateChange");
+        return {
+          ok: true,
+          playbackMode: "direct" as const,
+          matchedSong: song,
+          message: `已加入下一首 [Spotify]：${song.name} - ${song.artist}`,
+        };
+      }
+
+      // action === "add"
+      const wasIdle = this.player.getState() === "idle";
+      this.queue.add(this.withRequester({ ...song }, requesterName, requesterId));
+      if (wasIdle) {
+        this.queue.playAt(this.queue.size() - 1);
+        this.player.resetFailures();
+        const ok = await this.resolveAndPlay(this.queue.current()!);
+        this.emit("stateChange");
+        return {
+          ok,
+          playbackMode: "direct" as const,
+          matchedSong: song,
+          message: ok
+            ? `正在播放 [Spotify]：${song.name} - ${song.artist}`
+            : `无法通过 Spotify 播放：${song.name}`,
+        };
+      }
+      this.emit("stateChange");
+      return {
+        ok: true,
+        playbackMode: "direct" as const,
+        matchedSong: song,
+        message: `已加入队列 [Spotify]：${song.name} - ${song.artist}`,
+      };
+    });
   }
 
   /**
@@ -2541,6 +3027,20 @@ export class BotInstance extends EventEmitter {
 
   private async cmdAlbum(cmd: ParsedCommand, requesterName?: string, requesterId?: string): Promise<string> {
     if (!cmd.args) return "Usage: !album <album name or ID>";
+    if (isSpotifyInput(cmd.args)) {
+      try {
+        const res = await this.importSpotifyResource(
+          cmd.args,
+          "replace",
+          requesterName,
+          requesterId,
+          { notifyChatOnFinish: true },
+        );
+        return res.message;
+      } catch (err) {
+        return (err as Error).message;
+      }
+    }
     const provider = this.getProvider(cmd.flags);
 
     const explicitId = provider.platform === "subsonic" ? /^id:\s*(\S+)$/i.exec(cmd.args)?.[1] : undefined;

@@ -11,8 +11,8 @@
           ref="searchInput"
           v-model="query"
           class="search-input"
-          placeholder="搜索歌曲、歌手、专辑，或粘贴 Apple Music 歌单链接..."
-          @focus="historyOpen = true"
+          placeholder="搜索歌曲、歌手、专辑，或粘贴链接（网易云 / QQ / Spotify / Apple Music / B站 / YouTube）..."
+          @focus="historyOpen = searchHistoryEnabled"
           @blur="historyOpen = false"
           @keyup.enter="doSearch"
           autofocus
@@ -22,7 +22,7 @@
         </button>
         <!-- Recent searches for this browser. mousedown.prevent keeps the input
              focused so blur doesn't close the list before the click lands. -->
-        <div v-if="historyOpen && historyEntries.length" class="history-dropdown">
+        <div v-if="searchHistoryEnabled && historyOpen && historyEntries.length" class="history-dropdown">
           <div class="history-dropdown-head">
             <span>搜索历史</span>
             <button class="history-clear-btn" @mousedown.prevent @click="clearAllHistory">清空</button>
@@ -41,6 +41,24 @@
             </button>
           </div>
         </div>
+      </div>
+
+      <div v-if="detectedPlaylistLink" class="playlist-link-hint">
+        <Icon icon="mdi:playlist-music" class="playlist-link-hint-icon" />
+        <span class="playlist-link-hint-text">
+          检测到
+          <span class="platform-badge" :class="playlistHintBadgeClass(detectedPlaylistLink.platform)">
+            {{ playlistHintPlatformLabel(detectedPlaylistLink.platform) }}
+          </span>
+          {{ detectedPlaylistLink.resourceLabel }}链接，按回车或点击解析预览
+        </span>
+        <button
+          class="playlist-link-hint-btn"
+          :disabled="playlistLinkLoading"
+          @click="parsePlaylistLink(query.trim())"
+        >
+          {{ playlistLinkLoading ? '解析中...' : `解析${detectedPlaylistLink.resourceLabel || '链接'}` }}
+        </button>
       </div>
 
       <div
@@ -79,19 +97,19 @@
       <div v-if="uploadMessage" class="upload-message" :class="uploadMessageType">{{ uploadMessage }}</div>
     </div>
 
-    <!-- Apple Music 歌单解析面板（零平台侵入，按需展示） -->
-    <section v-if="appleMusicLoading || appleMusicError || appleMusicPlaylist" class="am-panel">
-      <div v-if="appleMusicLoading" class="am-loading">
+    <!-- 链接解析面板（支持 Apple Music / Spotify 及 网易云 / QQ / B站 / YouTube / 酷狗） -->
+    <section v-if="playlistLinkLoading || playlistLinkError || appleMusicPlaylist || spotifyLinkData || nativeLinkPlaylist" class="am-panel">
+      <div v-if="playlistLinkLoading" class="am-loading">
         <Icon icon="mdi:loading" class="spin" />
-        正在解析 Apple Music 歌单...
+        正在解析链接...
       </div>
 
-      <div v-else-if="appleMusicError" class="am-error-box">
+      <div v-else-if="playlistLinkError" class="am-error-box">
         <div class="am-error-text">
           <Icon icon="mdi:alert-circle-outline" class="am-error-icon" />
-          <span>{{ appleMusicError }}</span>
+          <span>{{ playlistLinkError }}</span>
         </div>
-        <button class="am-close-btn" @click="closeAppleMusicPanel" title="关闭">
+        <button class="am-close-btn" @click="closePlaylistLinkPanel" title="关闭">
           <Icon icon="mdi:close" />
         </button>
       </div>
@@ -103,7 +121,7 @@
             <div class="am-title-row">
               <span class="am-pill">Apple Music 歌单</span>
               <span v-if="appleMusicPlaylist.scope === 'library'" class="am-pill am-pill-private">资料库</span>
-              <button class="am-close-btn" @click="closeAppleMusicPanel" title="关闭面板">
+              <button class="am-close-btn" @click="closePlaylistLinkPanel" title="关闭面板">
                 <Icon icon="mdi:close" />
               </button>
             </div>
@@ -180,6 +198,236 @@
               </button>
             </div>
           </div>
+        </div>
+      </template>
+
+      <template v-else-if="spotifyLinkData">
+        <div class="am-header">
+          <CoverArt :url="spotifyLinkData.coverUrl" :size="120" :radius="12" :show-shadow="true" />
+          <div class="am-meta">
+            <div class="am-title-row">
+              <span class="am-pill sp-pill">
+                Spotify {{ spotifyLinkData.resourceType === 'album' ? '专辑' : spotifyLinkData.resourceType === 'track' ? '单曲' : '歌单' }}
+              </span>
+              <span
+                class="am-pill"
+                :class="spotifyLinkData.directPlayback ? 'sp-pill-direct' : 'sp-pill-fallback'"
+              >
+                {{ spotifyLinkData.directPlayback ? 'librespot 直接播放' : '自动匹配国内音源' }}
+              </span>
+              <button class="am-close-btn" @click="closePlaylistLinkPanel" title="关闭面板">
+                <Icon icon="mdi:close" />
+              </button>
+            </div>
+            <h2 class="am-name">{{ spotifyLinkData.name }}</h2>
+            <p v-if="spotifyLinkData.description" class="am-desc">{{ spotifyLinkData.description }}</p>
+            <div class="am-stats">
+              共 {{ spotifyLinkData.tracks.length }} 首
+              <template v-if="spotifyLinkData.directPlayback">
+                · Spotify (librespot) 已就绪，将优先直接播放
+              </template>
+              <template v-else>
+                · Spotify (librespot) 未启用或未就绪，将自动匹配到已启用的国内音源播放
+              </template>
+              <template v-if="spotifyLinkData.truncated">
+                · 免 Key 公开页最多预览前 100 首（在设置中配置 Spotify Client ID/Secret 可解析最多 500 首）
+              </template>
+            </div>
+            <div class="am-actions">
+              <button
+                v-if="canPlayAppleCollection"
+                class="am-btn am-btn-primary"
+                :disabled="spotifyImporting || spotifyLinkData.tracks.length === 0"
+                @click="importSpotifyLink('replace')"
+              >
+                <Icon :icon="spotifyImportingMode === 'replace' ? 'mdi:loading' : 'mdi:play'" :class="{ spin: spotifyImportingMode === 'replace' }" />
+                {{
+                  spotifyImportingMode === 'replace'
+                    ? (spotifyLinkData.directPlayback ? '加载播放中...' : '匹配开播中...')
+                    : spotifyLinkData.resourceType === 'track'
+                      ? (spotifyLinkData.directPlayback ? '直接播放' : '匹配并播放')
+                      : (spotifyLinkData.directPlayback ? '播放全部（Spotify 直播）' : '播放全部（自动匹配）')
+                }}
+              </button>
+              <button
+                v-if="canPlayAppleCollection"
+                class="am-btn am-btn-secondary"
+                :disabled="spotifyImporting || spotifyLinkData.tracks.length === 0"
+                @click="importSpotifyLink('append')"
+              >
+                <Icon :icon="spotifyImportingMode === 'append' ? 'mdi:loading' : 'mdi:playlist-plus'" :class="{ spin: spotifyImportingMode === 'append' }" />
+                {{
+                  spotifyImportingMode === 'append'
+                    ? (spotifyLinkData.directPlayback ? '追加中...' : '追加匹配中...')
+                    : spotifyLinkData.resourceType === 'track'
+                      ? '加入队列'
+                      : '追加全部到队列'
+                }}
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="spotifyLinkData.tracks.length === 0" class="am-empty">该链接暂无可解析曲目</div>
+        <div v-else class="am-track-list">
+          <div
+            v-for="(track, idx) in spotifyLinkData.tracks"
+            :key="`sp-${track.id}-${idx}`"
+            class="am-track-row"
+          >
+            <span class="am-track-index">{{ idx + 1 }}</span>
+            <CoverArt :url="track.coverUrl || spotifyLinkData.coverUrl" :size="42" :radius="6" />
+            <div class="am-track-info">
+              <div class="am-track-name">{{ track.name }}</div>
+              <div class="am-track-sub">
+                <span>{{ track.artist }}</span>
+                <span v-if="track.album" class="am-track-album"> · {{ track.album }}</span>
+              </div>
+            </div>
+            <span class="am-track-duration">{{ formatAmDuration(track.duration) }}</span>
+            <div class="am-track-actions">
+              <button
+                v-if="canPlayAppleTrack"
+                class="am-icon-btn"
+                :disabled="spotifyTrackBusyKey === `sp-${track.id}-${idx}`"
+                :title="spotifyLinkData.directPlayback ? 'Spotify 直接播放' : '匹配并播放'"
+                @click="playSpotifyParsedTrack(track, 'play', `sp-${track.id}-${idx}`)"
+              >
+                <Icon :icon="spotifyTrackBusyKey === `sp-${track.id}-${idx}` && spotifyTrackBusyAction === 'play' ? 'mdi:loading' : 'mdi:play'" :class="{ spin: spotifyTrackBusyKey === `sp-${track.id}-${idx}` && spotifyTrackBusyAction === 'play' }" />
+              </button>
+              <button
+                v-if="canPlayNextAppleTrack"
+                class="am-icon-btn"
+                :disabled="spotifyTrackBusyKey === `sp-${track.id}-${idx}`"
+                :title="spotifyLinkData.directPlayback ? 'Spotify 加入下一首' : '匹配并加入下一首'"
+                @click="playSpotifyParsedTrack(track, 'playNext', `sp-${track.id}-${idx}`)"
+              >
+                <Icon :icon="spotifyTrackBusyKey === `sp-${track.id}-${idx}` && spotifyTrackBusyAction === 'playNext' ? 'mdi:loading' : 'mdi:playlist-play'" :class="{ spin: spotifyTrackBusyKey === `sp-${track.id}-${idx}` && spotifyTrackBusyAction === 'playNext' }" />
+              </button>
+              <button
+                v-if="canAddAppleTrack"
+                class="am-icon-btn"
+                :disabled="spotifyTrackBusyKey === `sp-${track.id}-${idx}`"
+                :title="spotifyLinkData.directPlayback ? 'Spotify 加入队列' : '匹配并加入队列'"
+                @click="playSpotifyParsedTrack(track, 'add', `sp-${track.id}-${idx}`)"
+              >
+                <Icon :icon="spotifyTrackBusyKey === `sp-${track.id}-${idx}` && spotifyTrackBusyAction === 'add' ? 'mdi:loading' : 'mdi:plus'" :class="{ spin: spotifyTrackBusyKey === `sp-${track.id}-${idx}` && spotifyTrackBusyAction === 'add' }" />
+              </button>
+            </div>
+          </div>
+        </div>
+      </template>
+
+      <template v-else-if="nativeLinkPlaylist">
+        <div class="am-header">
+          <CoverArt :url="nativeLinkPlaylist.coverUrl" :size="120" :radius="12" :show-shadow="true" />
+          <div class="am-meta">
+            <div class="am-title-row">
+              <span class="platform-badge" :class="badgeClass(nativeLinkPlaylist.platform)">
+                {{ playlistHintPlatformLabel(nativeLinkPlaylist.platform) }}
+              </span>
+              <span class="am-native-tag">
+                {{
+                  nativeLinkPlaylist.resourceType === 'video'
+                    ? (nativeLinkPlaylist.songs.length > 1 ? '多P视频' : '视频链接')
+                    : '歌单链接'
+                }}
+              </span>
+              <button class="am-close-btn" @click="closePlaylistLinkPanel" title="关闭面板">
+                <Icon icon="mdi:close" />
+              </button>
+            </div>
+            <h2 class="am-name">{{ nativeLinkPlaylist.name }}</h2>
+            <p v-if="nativeLinkPlaylist.description" class="am-desc">{{ nativeLinkPlaylist.description }}</p>
+            <div class="am-stats">
+              {{
+                nativeLinkPlaylist.resourceType === 'video'
+                  ? (nativeLinkPlaylist.songs.length > 1 ? `共 ${nativeLinkPlaylist.songs.length} 个分P` : '哔哩哔哩视频')
+                  : `共 ${nativeLinkPlaylist.songs.length} 首歌曲`
+              }}
+            </div>
+            <div class="am-actions">
+              <template v-if="nativeLinkPlaylist.resourceType === 'video' && nativeLinkPlaylist.songs.length === 1">
+                <button
+                  v-if="canPlayAppleTrack"
+                  class="am-btn am-btn-primary"
+                  @click="store.playSong(nativeLinkPlaylist.songs[0], true)"
+                >
+                  <Icon icon="mdi:play" />
+                  立即播放
+                </button>
+                <button
+                  v-if="canPlayNextAppleTrack"
+                  class="am-btn am-btn-secondary"
+                  @click="store.playNextSong(nativeLinkPlaylist.songs[0], true)"
+                >
+                  <Icon icon="mdi:playlist-play" />
+                  加入下一首
+                </button>
+                <button
+                  v-if="canAddAppleTrack"
+                  class="am-btn am-btn-secondary"
+                  @click="store.addSong(nativeLinkPlaylist.songs[0], true)"
+                >
+                  <Icon icon="mdi:plus" />
+                  加入队列
+                </button>
+              </template>
+              <template v-else>
+                <button
+                  v-if="canPlayAppleCollection"
+                  class="am-btn am-btn-primary"
+                  :disabled="nativePlaylistBusy || nativeLinkPlaylist.songs.length === 0"
+                  @click="playNativeLinkPlaylist('replace')"
+                >
+                  <Icon :icon="nativePlaylistBusyMode === 'replace' ? 'mdi:loading' : 'mdi:play'" :class="{ spin: nativePlaylistBusyMode === 'replace' }" />
+                  {{ nativePlaylistBusyMode === 'replace' ? '加载中...' : '播放全部' }}
+                </button>
+                <button
+                  v-if="canPlayAppleCollection"
+                  class="am-btn am-btn-secondary"
+                  :disabled="nativePlaylistBusy || nativeLinkPlaylist.songs.length === 0"
+                  @click="playNativeLinkPlaylist('append')"
+                >
+                  <Icon :icon="nativePlaylistBusyMode === 'append' ? 'mdi:loading' : 'mdi:playlist-plus'" :class="{ spin: nativePlaylistBusyMode === 'append' }" />
+                  {{ nativePlaylistBusyMode === 'append' ? '追加中...' : '追加全部到队列' }}
+                </button>
+              </template>
+              <button
+                v-if="nativeLinkPlaylist.resourceType !== 'video' && !session.isGuest.value"
+                class="am-btn am-btn-secondary"
+                :class="{ 'am-btn-favorited': isFav(nativeLinkPlaylist) }"
+                @click="toggleFavPlaylist(nativeLinkPlaylist)"
+              >
+                <Icon :icon="isFav(nativeLinkPlaylist) ? 'mdi:heart' : 'mdi:heart-outline'" />
+                {{ isFav(nativeLinkPlaylist) ? '已收藏' : '收藏' }}
+              </button>
+              <router-link
+                v-if="nativeLinkPlaylist.resourceType !== 'video'"
+                class="am-btn am-btn-secondary am-btn-link"
+                :to="`/playlist/${encodeURIComponent(nativeLinkPlaylist.id)}?platform=${nativeLinkPlaylist.platform}`"
+              >
+                <Icon icon="mdi:open-in-new" />
+                歌单页
+              </router-link>
+            </div>
+          </div>
+        </div>
+
+        <div v-if="nativeLinkPlaylist.songs.length === 0" class="am-empty">
+          {{ nativeLinkPlaylist.resourceType === 'video' ? '未找到可播放视频' : '该歌单暂无曲目' }}
+        </div>
+        <div v-else class="am-track-list">
+          <SongCard
+            v-for="(song, idx) in nativeLinkPlaylist.songs"
+            :key="`${song.platform}-${song.id}-${idx}`"
+            :song="song"
+            :index="idx + 1"
+            :active="store.currentSong?.id === song.id"
+            @play="store.playSong(song, nativeLinkPlaylist.resourceType === 'video')"
+            @playNext="store.playNextSong(song, nativeLinkPlaylist.resourceType === 'video')"
+            @add="store.addSong(song, nativeLinkPlaylist.resourceType === 'video')"
+          />
         </div>
       </template>
     </section>
@@ -353,7 +601,7 @@
     </template>
 
     <div v-else class="search-intro">
-      <template v-if="historyEntries.length">
+      <template v-if="searchHistoryEnabled && historyEntries.length">
         <div class="history-tags-title">最近搜索</div>
         <div class="history-tags">
           <button
@@ -434,12 +682,47 @@ interface AppleMusicPlaylistPreview {
   tracks: AppleMusicTrackItem[];
 }
 
+interface NativePlaylistPreview {
+  id: string;
+  name: string;
+  description: string;
+  coverUrl: string;
+  songCount: number;
+  platform: string;
+  resourceType?: 'playlist' | 'video';
+  songs: Song[];
+}
+
+interface SpotifyLinkPreview {
+  id: string;
+  url: string;
+  name: string;
+  description: string;
+  coverUrl: string;
+  songCount: number;
+  directPlayback: boolean;
+  resourceType: 'playlist' | 'album' | 'track';
+  source: 'webapi' | 'embed';
+  truncated: boolean;
+  tracks: AppleMusicTrackItem[];
+}
+
+type DetectedPlaylistPlatform = 'applemusic' | 'spotify' | 'netease' | 'qq' | 'bilibili' | 'youtube' | 'kugou';
+
 const appleMusicUrl = ref('');
-const appleMusicLoading = ref(false);
-const appleMusicError = ref('');
+const playlistLinkLoading = ref(false);
+const playlistLinkError = ref('');
 const appleMusicPlaylist = ref<AppleMusicPlaylistPreview | null>(null);
+const spotifyLinkData = ref<SpotifyLinkPreview | null>(null);
+const nativeLinkPlaylist = ref<NativePlaylistPreview | null>(null);
 const appleMusicImporting = ref(false);
 const appleMusicImportingMode = ref<'replace' | 'append' | null>(null);
+const spotifyImporting = ref(false);
+const spotifyImportingMode = ref<'replace' | 'append' | null>(null);
+const spotifyTrackBusyKey = ref<string | null>(null);
+const spotifyTrackBusyAction = ref<'play' | 'playNext' | 'add' | null>(null);
+const nativePlaylistBusy = ref(false);
+const nativePlaylistBusyMode = ref<'replace' | 'append' | null>(null);
 const appleTrackBusyKey = ref<string | null>(null);
 const appleTrackBusyAction = ref<'play' | 'playNext' | 'add' | null>(null);
 
@@ -456,8 +739,88 @@ const canAddAppleTrack = computed(
   () => session.can('player.queue') || session.guestCan('addToQueue'),
 );
 
-function isAppleMusicPlaylistLink(input: string): boolean {
-  return /https?:\/\/(?:(?:beta|classical)\.)?music\.apple\.com\/(?:[a-z]{2}\/(?:playlist|library\/playlist)|library\/playlist)\//i.test(input);
+function detectPlaylistLink(input: string): { platform: DetectedPlaylistPlatform; resourceLabel: string } | null {
+  const q = (input ?? '').replace(/\[\/?url(?:=[^\]]*)?\]/gi, ' ').trim();
+  if (!q) return null;
+  if (/https?:\/\/(?:(?:beta|classical)\.)?music\.apple\.com\/(?:[a-z]{2}\/(?:playlist|library\/playlist)|library\/playlist)\//i.test(q)) {
+    return { platform: 'applemusic', resourceLabel: '歌单' };
+  }
+  const spUrlMatch = /https?:\/\/(?:open|play)\.spotify\.com\/(?:intl-[a-z-]+\/)?(?:embed\/)?(?:user\/[^/\s]+\/)?(playlist|album|track)\/[0-9A-Za-z]{16,32}/i.exec(q);
+  if (spUrlMatch) {
+    const kind = spUrlMatch[1].toLowerCase();
+    return {
+      platform: 'spotify',
+      resourceLabel: kind === 'album' ? '专辑' : kind === 'track' ? '单曲' : '歌单',
+    };
+  }
+  const spUriMatch = /\bspotify:(?:user:[^:\s]+:)?(playlist|album|track):[0-9A-Za-z]{16,32}\b/i.exec(q);
+  if (spUriMatch) {
+    const kind = spUriMatch[1].toLowerCase();
+    return {
+      platform: 'spotify',
+      resourceLabel: kind === 'album' ? '专辑' : kind === 'track' ? '单曲' : '歌单',
+    };
+  }
+  if (/https?:\/\/(?:spotify\.link|spoti\.fi)\/[0-9A-Za-z_-]+/i.test(q)) {
+    return { platform: 'spotify', resourceLabel: '分享' };
+  }
+  if (
+    (/music\.163\.com/i.test(q) && /playlist/i.test(q) && (/[?&#/]id=\d+/.test(q) || /\/playlist\/\d+/.test(q))) ||
+    /https?:\/\/163cn\.(?:tv|link)\/[0-9A-Za-z]+/i.test(q)
+  ) {
+    return { platform: 'netease', resourceLabel: '歌单' };
+  }
+  if (
+    (/y\.qq\.com/i.test(q) && (/\/playlist\/\d+/.test(q) || /[?&](?:id|disstid)=\d+/.test(q) || /taoge/i.test(q))) ||
+    /https?:\/\/c\d*\.y\.qq\.com\/base\/fcgi-bin\/u\?__=[0-9A-Za-z]+/i.test(q)
+  ) {
+    return { platform: 'qq', resourceLabel: '歌单' };
+  }
+  if (
+    /bilibili\.com/i.test(q) &&
+    (
+      /\/favlist\b[^#\s]*[?&]fid=\d+/i.test(q) ||
+      /\/medialist\/(?:detail|play)\/ml\d+/i.test(q) ||
+      /\/list\/ml\d+/i.test(q)
+    )
+  ) {
+    return { platform: 'bilibili', resourceLabel: '歌单' };
+  }
+  if (
+    (/bilibili\.com/i.test(q) && /\/video\/(?:BV[0-9A-Za-z]{8,12}|av\d+)/i.test(q)) ||
+    /^BV[0-9A-Za-z]{8,12}(?:\?p=\d+)?$/i.test(q)
+  ) {
+    return { platform: 'bilibili', resourceLabel: '视频' };
+  }
+  if (/https?:\/\/b23\.tv\/[0-9A-Za-z_-]+/i.test(q)) {
+    return { platform: 'bilibili', resourceLabel: '分享' };
+  }
+  if (/(?:youtube\.com|youtu\.be)/i.test(q) && /[?&]list=[\w-]+/.test(q)) {
+    return { platform: 'youtube', resourceLabel: '歌单' };
+  }
+  if (/kugou\.com/i.test(q) && /(?:[?&](?:global_collection_id|gcid)=|\/)collection_[\w-]+/i.test(q)) {
+    return { platform: 'kugou', resourceLabel: '歌单' };
+  }
+  return null;
+}
+
+const detectedPlaylistLink = computed(() => detectPlaylistLink(query.value));
+
+function playlistHintPlatformLabel(platform: string): string {
+  if (platform === 'applemusic') return 'Apple Music';
+  if (platform === 'spotify') return 'Spotify';
+  if (platform === 'netease') return '网易云音乐';
+  if (platform === 'qq') return 'QQ 音乐';
+  if (platform === 'bilibili') return '哔哩哔哩';
+  if (platform === 'youtube') return 'YouTube';
+  if (platform === 'kugou') return '酷狗音乐';
+  return platform;
+}
+
+function playlistHintBadgeClass(platform: string): string {
+  if (platform === 'applemusic') return 'badge-applemusic';
+  if (platform === 'spotify') return 'badge-spotify';
+  return badgeClass(platform);
 }
 
 function formatAmDuration(sec: number): string {
@@ -467,28 +830,145 @@ function formatAmDuration(sec: number): string {
   return `${m}:${String(s).padStart(2, '0')}`;
 }
 
-function closeAppleMusicPanel() {
+function closePlaylistLinkPanel() {
   appleMusicPlaylist.value = null;
-  appleMusicError.value = '';
+  spotifyLinkData.value = null;
+  nativeLinkPlaylist.value = null;
+  playlistLinkError.value = '';
   appleMusicUrl.value = '';
 }
 
-async function parseAppleMusicLink(rawUrl: string) {
+async function parsePlaylistLink(rawUrl: string) {
   historyOpen.value = false;
-  appleMusicLoading.value = true;
-  appleMusicError.value = '';
+  playlistLinkLoading.value = true;
+  playlistLinkError.value = '';
   appleMusicPlaylist.value = null;
+  spotifyLinkData.value = null;
+  nativeLinkPlaylist.value = null;
   appleMusicUrl.value = rawUrl;
   try {
-    const res = await axios.post('/api/music/applemusic/parse-playlist', { url: rawUrl });
-    appleMusicPlaylist.value = res.data?.playlist ?? null;
-    if (!appleMusicPlaylist.value) {
-      appleMusicError.value = '未能解析出 Apple Music 歌单数据';
+    const res = await axios.post('/api/music/playlist/parse-url', { url: rawUrl });
+    if (res.data?.kind === 'applemusic' && res.data?.playlist) {
+      appleMusicPlaylist.value = res.data.playlist;
+    } else if (res.data?.kind === 'spotify' && res.data?.playlist) {
+      spotifyLinkData.value = {
+        ...res.data.playlist,
+        url: res.data.url || rawUrl,
+        directPlayback: Boolean(res.data.directPlayback),
+        resourceType: res.data.resourceType || 'playlist',
+        source: res.data.source || 'embed',
+        truncated: Boolean(res.data.playlist.truncated),
+      };
+    } else if (res.data?.kind === 'native' && res.data?.playlist) {
+      nativeLinkPlaylist.value = {
+        ...res.data.playlist,
+        resourceType: res.data.resourceType === 'video' ? 'video' : 'playlist',
+      };
+    } else {
+      playlistLinkError.value = '未能解析出有效曲目数据';
     }
   } catch (err: any) {
-    appleMusicError.value = err?.response?.data?.error || 'Apple Music 歌单解析失败，请稍后重试';
+    playlistLinkError.value = err?.response?.data?.error || '链接解析失败，请稍后重试';
   } finally {
-    appleMusicLoading.value = false;
+    playlistLinkLoading.value = false;
+  }
+}
+
+async function importSpotifyLink(mode: 'replace' | 'append') {
+  const data = spotifyLinkData.value;
+  if (!data || spotifyImporting.value) return;
+  const botId = await store.ensureActiveBot();
+  if (!botId) {
+    store.notify('请先连接一个音乐机器人', 'error');
+    return;
+  }
+  spotifyImporting.value = true;
+  spotifyImportingMode.value = mode;
+  const hint = data.directPlayback
+    ? (mode === 'replace' ? '正在通过 Spotify 直接播放...' : '正在追加 Spotify 曲目到队列...')
+    : (mode === 'replace' ? '正在匹配并播放 Spotify 曲目...' : '正在匹配并追加 Spotify 曲目...');
+  store.notify(hint, 'info');
+  try {
+    const res = await axios.post(`/api/player/${botId}/spotify/play-url`, {
+      url: data.url || appleMusicUrl.value,
+      mode,
+    });
+    const ok = res.data?.ok !== false;
+    store.notify(res.data?.message || (ok ? '已开始播放 Spotify 内容' : '导入失败'), ok ? 'success' : 'error');
+    if (ok) {
+      store.fetchQueue();
+    }
+  } catch (err: any) {
+    store.notify(err?.response?.data?.error || '导入 Spotify 链接失败', 'error');
+  } finally {
+    spotifyImporting.value = false;
+    spotifyImportingMode.value = null;
+  }
+}
+
+async function playSpotifyParsedTrack(track: AppleMusicTrackItem, action: 'play' | 'playNext' | 'add', key: string) {
+  if (spotifyTrackBusyKey.value) return;
+  const botId = await store.ensureActiveBot();
+  if (!botId) {
+    store.notify('请先连接一个音乐机器人', 'error');
+    return;
+  }
+  spotifyTrackBusyKey.value = key;
+  spotifyTrackBusyAction.value = action;
+  const direct = spotifyLinkData.value?.directPlayback === true;
+  const actionHint = action === 'play' ? '播放' : action === 'playNext' ? '加入下一首' : '加入队列';
+  store.notify(direct ? `正在通过 Spotify ${actionHint}「${track.name}」...` : `正在匹配「${track.name}」并${actionHint}...`, 'info');
+  try {
+    const res = await axios.post(`/api/player/${botId}/spotify/play-track`, {
+      track,
+      action,
+    });
+    const ok = res.data?.ok === true;
+    store.notify(res.data?.message || (ok ? `已${actionHint}：${track.name}` : '未找到可播放曲目'), ok ? 'success' : 'error');
+    if (ok) {
+      store.fetchQueue();
+    }
+  } catch (err: any) {
+    const msg = err?.response?.status === 403
+      ? `没有权限${actionHint}`
+      : (err?.response?.data?.error || '操作失败');
+    store.notify(msg, 'error');
+  } finally {
+    spotifyTrackBusyKey.value = null;
+    spotifyTrackBusyAction.value = null;
+  }
+}
+
+async function playNativeLinkPlaylist(mode: 'replace' | 'append') {
+  const pl = nativeLinkPlaylist.value;
+  if (!pl || nativePlaylistBusy.value) return;
+  nativePlaylistBusy.value = true;
+  nativePlaylistBusyMode.value = mode;
+  try {
+    if (pl.resourceType === 'video') {
+      if (pl.songs.length === 0) return;
+      if (mode === 'replace') {
+        await store.playSong(pl.songs[0], true);
+        for (let i = 1; i < pl.songs.length; i++) {
+          await store.addSong(pl.songs[i], true, true);
+        }
+        if (pl.songs.length > 1) {
+          store.notify(`已加载全部 ${pl.songs.length} 个分P，正在播放：${pl.songs[0].name}`, 'success');
+          store.fetchQueue();
+        }
+      } else {
+        for (const song of pl.songs) {
+          await store.addSong(song, true, true);
+        }
+        store.notify(`已追加 ${pl.songs.length} 个分P到队列`, 'success');
+        store.fetchQueue();
+      }
+      return;
+    }
+    await store.playPlaylist(pl.id, pl.platform, mode);
+  } finally {
+    nativePlaylistBusy.value = false;
+    nativePlaylistBusyMode.value = null;
   }
 }
 
@@ -561,6 +1041,10 @@ const allArtists = ref<Artist[]>([]);
 // so SSR/blocked-storage environments simply start empty.
 const historyEntries = ref<SearchHistoryEntry[]>([]);
 const historyOpen = ref(false);
+const searchHistoryEnabled = session.searchHistoryEnabled;
+watch(searchHistoryEnabled, (enabled) => {
+  if (!enabled) historyOpen.value = false;
+});
 const hasMoreMap = ref<Record<string, boolean>>({});
 const loadingMore = ref<Record<TabType, boolean>>({ songs: false, albums: false, playlists: false });
 const loading = ref(false);
@@ -757,11 +1241,11 @@ async function fetchSource(source: SearchSource) {
 async function doSearch() {
   const trimmed = query.value.trim();
   if (!trimmed) return;
-  if (isAppleMusicPlaylistLink(trimmed)) {
-    await parseAppleMusicLink(trimmed);
+  if (detectPlaylistLink(trimmed)) {
+    await parsePlaylistLink(trimmed);
     return;
   }
-  closeAppleMusicPanel();
+  closePlaylistLinkPanel();
   recordHistory();
   searched.value = true;
   activeTab.value = 'songs';
@@ -777,6 +1261,7 @@ async function doSearch() {
 
 // ---- 搜索历史 ----
 function recordHistory() {
+  if (!searchHistoryEnabled.value) return;
   historyEntries.value = pushHistory(historyEntries.value, query.value, selectedSource.value);
   saveHistory(historyEntries.value);
 }
@@ -1490,7 +1975,72 @@ onMounted(async () => {
   }
 }
 
-/* Apple Music 歌单解析面板 */
+/* 歌单链接即时检测提示条 */
+.playlist-link-hint {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 10px 14px;
+  margin-bottom: 14px;
+  border-radius: var(--radius-md);
+  background: rgba(51, 94, 234, 0.08);
+  border: 1px solid rgba(51, 94, 234, 0.28);
+  font-size: 13px;
+  color: var(--text-primary);
+}
+
+.playlist-link-hint-icon {
+  flex-shrink: 0;
+  font-size: 20px;
+  color: var(--color-primary);
+}
+
+.playlist-link-hint-text {
+  flex: 1;
+  min-width: 0;
+  display: flex;
+  align-items: center;
+  flex-wrap: wrap;
+  gap: 6px;
+}
+
+.playlist-link-hint-btn {
+  flex-shrink: 0;
+  padding: 6px 14px;
+  border-radius: var(--radius-sm);
+  background: var(--color-primary);
+  color: #fff;
+  font-size: 12px;
+  font-family: inherit;
+  font-weight: var(--fw-semi);
+  cursor: pointer;
+
+  &:disabled {
+    opacity: 0.65;
+    cursor: not-allowed;
+  }
+}
+
+.badge-applemusic {
+  background: rgba(250, 35, 59, 0.14);
+  color: #fa233b;
+}
+
+.am-native-tag {
+  font-size: 12px;
+  color: var(--text-tertiary);
+}
+
+.am-btn-favorited {
+  color: #e74c3c;
+  border-color: rgba(231, 76, 60, 0.45);
+}
+
+.am-btn-link {
+  text-decoration: none;
+}
+
+/* Apple Music / 跨平台歌单解析面板 */
 .am-panel {
   margin-bottom: 28px;
   padding: 20px;
@@ -1572,6 +2122,22 @@ onMounted(async () => {
 .am-pill-private {
   background: rgba(245, 158, 11, 0.15);
   color: #f59e0b;
+}
+
+.badge-spotify,
+.sp-pill {
+  background: rgba(29, 185, 84, 0.16);
+  color: #1db954;
+}
+
+.sp-pill-direct {
+  background: rgba(29, 185, 84, 0.14);
+  color: #1db954;
+}
+
+.sp-pill-fallback {
+  background: rgba(51, 94, 234, 0.14);
+  color: var(--color-primary);
 }
 
 .am-close-btn {

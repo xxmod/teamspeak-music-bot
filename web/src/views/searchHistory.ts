@@ -10,6 +10,28 @@
 
 export const SEARCH_HISTORY_MAX = 10;
 export const SEARCH_HISTORY_STORAGE_KEY = 'search-history';
+export const GUEST_SEARCH_HISTORY_ENABLED_KEY = 'guest-search-history-enabled';
+
+export function readGuestSearchHistoryEnabled(storage: StorageLike | null = defaultStorage()): boolean {
+  try {
+    const raw = storage?.getItem(GUEST_SEARCH_HISTORY_ENABLED_KEY);
+    if (raw === '0' || raw === 'false') return false;
+    return true;
+  } catch {
+    return true;
+  }
+}
+
+export function saveGuestSearchHistoryEnabled(
+  enabled: boolean,
+  storage: StorageLike | null = defaultStorage(),
+): void {
+  try {
+    storage?.setItem(GUEST_SEARCH_HISTORY_ENABLED_KEY, enabled ? '1' : '0');
+  } catch {
+    // Ignore storage errors.
+  }
+}
 
 export interface SearchHistoryEntry {
   q: string;

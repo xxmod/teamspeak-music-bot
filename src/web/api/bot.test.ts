@@ -311,6 +311,7 @@ describe("bot router /settings", () => {
       deviceName: "MyDevice",
       bitrate: 160,
       hasClientSecret: true,
+      proxyUrl: "",
     });
     // The raw secret is never serialized to the client.
     expect(withSecret.body.spotify).not.toHaveProperty("clientSecret");
@@ -340,6 +341,7 @@ describe("bot router /settings", () => {
       deviceName: "Dev",
       bitrate: 160,
       hasClientSecret: false,
+      proxyUrl: "",
     });
     expect(res.body.spotify).not.toHaveProperty("clientSecret");
 
@@ -348,6 +350,30 @@ describe("bot router /settings", () => {
     const persisted = JSON.parse(readFileSync(configPath, "utf-8"));
     expect(persisted.spotify.clientId).toBe("cid");
     expect(persisted.spotify.backend).toBe("librespot");
+  });
+
+  it("POST /settings validates, masks, and preserves spotify.proxyUrl credentials independently", async () => {
+    const bad = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ spotify: { proxyUrl: "ftp://invalid" } });
+    expect(bad.status).toBe(400);
+
+    const saved = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ spotify: { proxyUrl: "http://alice:topsecret@127.0.0.1:42251" } });
+    expect(saved.status).toBe(200);
+    expect(saved.body.spotify.proxyUrl).toBe("http://alice:***@127.0.0.1:42251");
+    expect(config.spotify.proxyUrl).toBe("http://alice:topsecret@127.0.0.1:42251");
+
+    // Re-posting the masked value preserves the stored password.
+    const unchanged = await request(app)
+      .post("/api/bot/settings")
+      .set("Cookie", cookie)
+      .send({ spotify: { proxyUrl: "http://alice:***@127.0.0.1:42251" } });
+    expect(unchanged.status).toBe(200);
+    expect(config.spotify.proxyUrl).toBe("http://alice:topsecret@127.0.0.1:42251");
   });
 
   it("POST /settings ignores an invalid spotify backend/bitrate (partial-merge, no 400)", async () => {

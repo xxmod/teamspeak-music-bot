@@ -225,6 +225,7 @@ export function createSessionRouter(
       bots: ctx.bots === "all" ? "all" : [...ctx.bots],
       guest: ctx.guest ?? null,
       accentColor: user.role === "guest" ? null : users.getAccentColor(user.id),
+      searchHistoryEnabled: user.role === "guest" ? null : users.getSearchHistoryEnabled(user.id),
     });
   });
 
@@ -233,16 +234,46 @@ export function createSessionRouter(
       res.status(403).json({ error: "guests store appearance preferences locally" });
       return;
     }
-    const color = req.body?.accentColor;
-    if (typeof color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(color)) {
-      res.status(400).json({ error: "invalid accent color" });
+    const body = req.body ?? {};
+    const hasAccent = Object.prototype.hasOwnProperty.call(body, "accentColor");
+    const hasSearchHistory = Object.prototype.hasOwnProperty.call(body, "searchHistoryEnabled");
+    if (!hasAccent && !hasSearchHistory) {
+      res.status(400).json({ error: "no valid preference fields provided" });
       return;
     }
-    if (!users.setAccentColor(req.user!.id, color.toLowerCase())) {
+
+    let nextColor: string | undefined;
+    if (hasAccent) {
+      const color = body.accentColor;
+      if (typeof color !== "string" || !/^#[0-9a-fA-F]{6}$/.test(color)) {
+        res.status(400).json({ error: "invalid accent color" });
+        return;
+      }
+      nextColor = color.toLowerCase();
+    }
+
+    let nextSearchHistory: boolean | undefined;
+    if (hasSearchHistory) {
+      if (typeof body.searchHistoryEnabled !== "boolean") {
+        res.status(400).json({ error: "invalid searchHistoryEnabled value" });
+        return;
+      }
+      nextSearchHistory = body.searchHistoryEnabled;
+    }
+
+    if (nextColor !== undefined && !users.setAccentColor(req.user!.id, nextColor)) {
       res.status(404).json({ error: "user not found" });
       return;
     }
-    res.json({ accentColor: color.toLowerCase() });
+    if (nextSearchHistory !== undefined && !users.setSearchHistoryEnabled(req.user!.id, nextSearchHistory)) {
+      res.status(404).json({ error: "user not found" });
+      return;
+    }
+
+    res.json({
+      accentColor: users.getAccentColor(req.user!.id),
+      searchHistoryEnabled: users.getSearchHistoryEnabled(req.user!.id),
+    });
   });
 
   router.post("/change-password", requireAuthInline, async (req, res) => {

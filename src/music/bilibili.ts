@@ -85,19 +85,28 @@ export function pickStableAudioUrl(stream: {
 
 /**
  * 解析带有分P信息的 B站 ID 或 URL。
- * 支持形如 "BVxxxx", "BVxxxx?p=2", "BVxxxx:p2" 以及完整 URL 等格式，默认 page 为 1。
+ * 支持形如 "BVxxxx", "BVxxxx?p=2", "BVxxxx:p2", "av12345", "av12345?p=2" 以及完整 URL 等格式，默认 page 为 1。
  */
-export function parseBilibiliId(songId: string): { bvid: string; page: number } {
+export function parseBilibiliId(songId: string): { bvid: string; aid?: number; page: number } {
   const str = (songId ?? "").trim();
-  const bvMatch = str.match(/BV[0-9A-Za-z]+/i);
-  if (!bvMatch) {
-    return { bvid: str, page: 1 };
-  }
-  const bvid = bvMatch[0];
   const pageMatch = str.match(/[?&]p=(\d+)|:p?(\d+)/i);
   const pageStr = pageMatch ? (pageMatch[1] ?? pageMatch[2]) : undefined;
-  const page = pageStr ? parseInt(pageStr, 10) : 1;
-  return { bvid, page: Math.max(1, page) };
+  const page = Math.max(1, pageStr ? parseInt(pageStr, 10) : 1);
+
+  const bvMatch = str.match(/BV[0-9A-Za-z]+/i);
+  if (bvMatch) {
+    return { bvid: bvMatch[0], page };
+  }
+
+  const avMatch = str.match(/(?:^|\/|\b)av(\d+)\b/i);
+  if (avMatch) {
+    const aid = parseInt(avMatch[1], 10);
+    if (Number.isSafeInteger(aid) && aid > 0) {
+      return { bvid: `av${aid}`, aid, page };
+    }
+  }
+
+  return { bvid: str, page };
 }
 
 export class BiliBiliProvider implements MusicProvider {
@@ -271,15 +280,16 @@ export class BiliBiliProvider implements MusicProvider {
   }
 
   async getSongDetail(songId: string): Promise<Song | null> {
-    const { bvid, page } = parseBilibiliId(songId);
+    const { bvid: parsedBvid, aid, page } = parseBilibiliId(songId);
     try {
       const res = await this.api.get("/x/web-interface/view", {
-        params: { bvid },
+        params: aid ? { aid } : { bvid: parsedBvid },
         headers: this.cookieHeaders,
       });
 
       const data = res.data?.data;
       if (!data) return null;
+      const bvid = String(data.bvid || parsedBvid);
 
       const pages = data.pages ?? [];
       // 缓存所有分P的 cid 映射
@@ -324,15 +334,16 @@ export class BiliBiliProvider implements MusicProvider {
 
   /** 获取视频所有分P列表 */
   async getVideoParts(bvid: string): Promise<BiliVideoPartsResult | null> {
-    const { bvid: cleanBvid } = parseBilibiliId(bvid);
+    const { bvid: parsedBvid, aid } = parseBilibiliId(bvid);
     try {
       const res = await this.api.get("/x/web-interface/view", {
-        params: { bvid: cleanBvid },
+        params: aid ? { aid } : { bvid: parsedBvid },
         headers: this.cookieHeaders,
       });
 
       const data = res.data?.data;
       if (!data) return null;
+      const cleanBvid = String(data.bvid || parsedBvid);
 
       const pages = data.pages ?? [];
       for (const p of pages) {

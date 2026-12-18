@@ -5,6 +5,7 @@ export interface SpotifyConfigForm {
   clientSecret: string; // blank means "unchanged"
   deviceName: string;
   bitrate: number;
+  proxyUrl?: string;
 }
 
 export interface SpotifyStatus {
@@ -28,6 +29,7 @@ export function buildSpotifyPayload(f: SpotifyConfigForm): { spotify: Record<str
     bitrate: f.bitrate,
   };
   if (f.clientSecret && f.clientSecret.length > 0) spotify.clientSecret = f.clientSecret;
+  if (typeof f.proxyUrl === "string") spotify.proxyUrl = f.proxyUrl.trim();
   return { spotify };
 }
 

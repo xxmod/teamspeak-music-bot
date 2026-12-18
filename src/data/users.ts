@@ -24,6 +24,8 @@ export interface UserRow {
 export interface UserStore {
   getAccentColor(userId: string): string;
   setAccentColor(userId: string, color: string): boolean;
+  getSearchHistoryEnabled(userId: string): boolean;
+  setSearchHistoryEnabled(userId: string, enabled: boolean): boolean;
   countUsers(): number;
   countAdmins(): number;
   createUser(username: string, password: string, role: UserRole): Promise<UserRow>;
@@ -75,6 +77,19 @@ export function createUserStore(db: Database.Database): UserStore {
     },
     setAccentColor(userId, color) {
       return db.prepare("UPDATE users SET accentColor = ?, updatedAt = ? WHERE id = ? AND role != 'guest'").run(color, Date.now(), userId).changes > 0;
+    },
+    getSearchHistoryEnabled(userId) {
+      const row = db.prepare("SELECT searchHistoryEnabled FROM users WHERE id = ?").get(userId) as
+        | { searchHistoryEnabled: number }
+        | undefined;
+      return row === undefined ? true : Boolean(row.searchHistoryEnabled);
+    },
+    setSearchHistoryEnabled(userId, enabled) {
+      return (
+        db
+          .prepare("UPDATE users SET searchHistoryEnabled = ?, updatedAt = ? WHERE id = ? AND role != 'guest'")
+          .run(enabled ? 1 : 0, Date.now(), userId).changes > 0
+      );
     },
     countUsers() {
       return (countStmt.get() as { n: number }).n;

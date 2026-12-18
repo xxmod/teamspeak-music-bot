@@ -87,6 +87,23 @@
         </div>
         <p v-if="accentSaveError" class="accent-feedback invalid" aria-live="polite">{{ accentSaveError }}</p>
       </div>
+
+      <div class="accent-setting">
+        <label class="profile-toggle behavior-toggle">
+          <div class="profile-toggle-text">
+            <div class="profile-toggle-label">显示搜索历史栏</div>
+            <div class="profile-toggle-hint">关闭后，搜索框聚焦时不再弹出搜索历史下拉栏，也不会继续记录新的搜索历史（仅影响当前账号）。</div>
+          </div>
+          <input
+            type="checkbox"
+            class="profile-toggle-switch"
+            :checked="session.searchHistoryEnabled.value"
+            :disabled="searchHistorySaving"
+            @change="toggleSearchHistory(($event.target as HTMLInputElement).checked)"
+          />
+        </label>
+        <p v-if="searchHistorySaveError" class="accent-feedback invalid" aria-live="polite">{{ searchHistorySaveError }}</p>
+      </div>
     </section>
 
     <!-- Account: own password change -->
@@ -1002,6 +1019,17 @@
         <div class="form-group">
           <label>设备名称</label>
           <input v-model="spotifyForm.deviceName" class="input" autocomplete="off" placeholder="TSMusicBot" />
+        </div>
+
+        <!-- Independent Proxy URL (does not share Apple Music proxy) -->
+        <div class="form-group">
+          <label>网络代理（可选，独立于 Apple Music）</label>
+          <input
+            v-model="spotifyForm.proxyUrl"
+            class="input"
+            autocomplete="off"
+            placeholder="例如 http://127.0.0.1:42251（留空直连，用于 Spotify 链接解析及 Web API）"
+          />
         </div>
 
         <div class="spotify-actions">
@@ -2779,6 +2807,7 @@ const spotifyForm = reactive<SpotifyConfigForm>({
   clientSecret: '',
   deviceName: 'TSMusicBot',
   bitrate: 320,
+  proxyUrl: '',
 });
 const spotifyHasSecret = ref(false);
 const spotifyStatus = ref<SpotifyStatus | null>(null);
@@ -2809,6 +2838,7 @@ function applySpotifyConfig(sp: any) {
   if (typeof sp.bitrate === 'number') spotifyForm.bitrate = sp.bitrate;
   spotifyForm.clientSecret = ''; // always blank on load; blank on save = unchanged
   spotifyHasSecret.value = Boolean(sp.hasClientSecret);
+  spotifyForm.proxyUrl = typeof sp.proxyUrl === 'string' ? sp.proxyUrl : '';
 }
 
 async function loadSpotifyStatus() {
@@ -2822,11 +2852,17 @@ async function loadSpotifyStatus() {
 
 async function saveSpotify() {
   spotifySaving.value = true;
+  spotifyMessage.value = '';
   try {
     const res = await axios.post('/api/bot/settings', buildSpotifyPayload(spotifyForm));
     applySpotifyConfig(res.data?.spotify);
     await loadSpotifyStatus();
-  } catch { /* ignore */ } finally {
+    spotifyMessageTone.value = 'ok';
+    spotifyMessage.value = 'Spotify 设置已保存';
+  } catch (err: any) {
+    spotifyMessageTone.value = 'warn';
+    spotifyMessage.value = err?.response?.data?.error || '保存 Spotify 设置失败';
+  } finally {
     spotifySaving.value = false;
   }
 }
@@ -3083,6 +3119,21 @@ const session = useSession();
 const { can } = session;
 const accentSaving = ref(false);
 const accentSaveError = ref('');
+const searchHistorySaving = ref(false);
+const searchHistorySaveError = ref('');
+
+async function toggleSearchHistory(enabled: boolean) {
+  if (searchHistorySaving.value) return;
+  searchHistorySaving.value = true;
+  searchHistorySaveError.value = '';
+  try {
+    await session.saveSearchHistoryEnabled(enabled);
+  } catch (error) {
+    searchHistorySaveError.value = (error as Error).message || '搜索历史设置保存失败，请稍后重试。';
+  } finally {
+    searchHistorySaving.value = false;
+  }
+}
 const guestSavedAccent = ref(readGuestAccent());
 const accentDirty = computed(() => store.accentColor !==
   (session.isGuest.value ? guestSavedAccent.value : session.currentUser.value?.accentColor ?? DEFAULT_ACCENT));

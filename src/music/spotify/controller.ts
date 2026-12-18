@@ -202,6 +202,19 @@ export class SpotifyController extends EventEmitter {
     return this.config.enabled && this.chooseBackend() !== null;
   }
 
+  /**
+   * True iff this controller is genuinely able to stream Spotify natively via
+   * librespot right now: enabled in config, a binary backend is selectable, and
+   * (for Rust librespot) OAuth is authorized.
+   */
+  isPlaybackReady(): boolean {
+    if (!this.isAvailable()) return false;
+    const kind = this.chooseBackend();
+    if (!kind) return false;
+    if (kind === "librespot" && !this.oauth.isAuthorized()) return false;
+    return true;
+  }
+
   /** Build the concrete backend for the chosen kind (or the injected fake). */
   private buildBackend(kind: SpotifyBackendKind): SpotifyAudioBackend {
     if (this.injectedFactory) return this.injectedFactory();

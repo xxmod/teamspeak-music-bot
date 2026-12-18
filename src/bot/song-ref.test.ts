@@ -184,12 +184,46 @@ describe("parsePlaylistRef (#160 play a playlist from its link)", () => {
   it("finds the link inside an app's share text", () => {
     expect(parsePlaylistRef("分享某人创建的歌单「深夜」: https://y.music.163.com/m/playlist?id=123&userid=77 (来自@网易云音乐)")).toEqual({ id: "123", platform: "netease" });
   });
+
+  it("parses Bilibili favlist and medialist URLs", () => {
+    expect(parsePlaylistRef("https://space.bilibili.com/12345/favlist?fid=987654321&ftype=create")).toEqual({
+      id: "987654321",
+      platform: "bilibili",
+    });
+    expect(parsePlaylistRef("https://www.bilibili.com/medialist/detail/ml55667788")).toEqual({
+      id: "55667788",
+      platform: "bilibili",
+    });
+  });
+
+  it("parses Kugou collection playlist URLs with global_collection_id", () => {
+    expect(parsePlaylistRef("https://www.kugou.com/yy/special/single/?global_collection_id=collection_3_12345_6")).toEqual({
+      id: "collection_3_12345_6",
+      platform: "kugou",
+    });
+    expect(parsePlaylistRef("https://www.bilibili.com/list/ml654321")).toEqual({
+      id: "654321",
+      platform: "bilibili",
+    });
+  });
+
+  it("recognizes Bilibili av video URLs and bare BV with ?p=N in parseSongRef", () => {
+    expect(parseSongRef("https://www.bilibili.com/video/av170001?p=2")).toEqual({
+      id: "av170001?p=2",
+      platform: "bilibili",
+    });
+    expect(parseSongRef("BV1xx411c7mD?p=3")).toEqual({
+      id: "BV1xx411c7mD?p=3",
+      platform: "bilibili",
+    });
+  });
 });
 
 describe("findShareShortLink (#160)", () => {
-  it("finds NetEase and QQ app short links, even inside share text or BBCode", () => {
+  it("finds NetEase, QQ, and Bilibili b23.tv app short links, even inside share text or BBCode", () => {
     expect(findShareShortLink("歌单「深夜」: https://163cn.tv/Abc123 (来自@网易云音乐)")).toBe("https://163cn.tv/Abc123");
     expect(findShareShortLink("[URL]https://c6.y.qq.com/base/fcgi-bin/u?__=AbCd12[/URL]")).toBe("https://c6.y.qq.com/base/fcgi-bin/u?__=AbCd12");
+    expect(findShareShortLink("【测试视频】 https://b23.tv/XyZ9876")).toBe("https://b23.tv/XyZ9876");
   });
 
   it("ignores every other host, so we never fetch arbitrary user-supplied URLs", () => {

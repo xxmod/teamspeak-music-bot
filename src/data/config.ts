@@ -24,6 +24,8 @@ export interface SpotifyConfig {
   clientSecret: string;
   deviceName: string;
   bitrate: number;
+  /** 可选独立 HTTP/HTTPS 代理地址（例如 "http://127.0.0.1:42251"，留空直连，独立于 Apple Music 代理） */
+  proxyUrl?: string;
 }
 
 export interface JellyfinConfig {
@@ -350,6 +352,7 @@ export function getDefaultConfig(): BotConfig {
       clientSecret: "",
       deviceName: "TSMusicBot",
       bitrate: 320,
+      proxyUrl: "",
     },
     subsonic: { serverUrl: "", username: "", password: "" },
     jellyfin: {
@@ -506,6 +509,7 @@ export function loadConfig(path: string): BotConfig {
       bitrate: validBitrates.includes(partialSp.bitrate as number)
         ? (partialSp.bitrate as number)
         : defaults.spotify.bitrate,
+      proxyUrl: sanitizeAppleMusicProxyUrl(partialSp.proxyUrl),
     };
 
     // Sanitize the jellyfin block on load, mirroring the spotify handling: a

@@ -160,6 +160,32 @@ describe("session router", () => {
     expect(users.getAccentColor(alice.id)).toBe('#335eea');
   });
 
+  it("stores searchHistoryEnabled preference per account independently from accentColor", async () => {
+    const alice = await users.createUser("alice", "pw-alice", "member");
+    const bob = await users.createUser("bob", "pw-bob", "member");
+    const cookieA = `${SESSION_COOKIE_NAME}=${sessions.createSession(alice.id).token}`;
+    const cookieB = `${SESSION_COOKIE_NAME}=${sessions.createSession(bob.id).token}`;
+
+    // Defaults to enabled
+    expect((await request(app).get("/api/session/me").set("Cookie", cookieA)).body.searchHistoryEnabled).toBe(true);
+
+    // Turning off for alice does not affect bob or alice's accentColor
+    const updated = await request(app)
+      .put("/api/session/preferences")
+      .set("Cookie", cookieA)
+      .send({ searchHistoryEnabled: false });
+    expect(updated.status).toBe(200);
+    expect(updated.body.searchHistoryEnabled).toBe(false);
+    expect(updated.body.accentColor).toBe("#335eea");
+
+    expect((await request(app).get("/api/session/me").set("Cookie", cookieA)).body.searchHistoryEnabled).toBe(false);
+    expect((await request(app).get("/api/session/me").set("Cookie", cookieB)).body.searchHistoryEnabled).toBe(true);
+
+    // Rejects non-boolean values and empty body
+    expect((await request(app).put("/api/session/preferences").set("Cookie", cookieA).send({ searchHistoryEnabled: "no" })).status).toBe(400);
+    expect((await request(app).put("/api/session/preferences").set("Cookie", cookieA).send({})).status).toBe(400);
+  });
+
   it("POST /logout deletes the session and clears the cookie", async () => {
     await users.createUser("alice", "pw-alice", "admin");
     const loginRes = await request(app)

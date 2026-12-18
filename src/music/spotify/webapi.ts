@@ -1,5 +1,6 @@
-import axios, { type AxiosInstance } from "axios";
+import axios, { type AxiosInstance, type AxiosRequestConfig } from "axios";
 import type { Song, Album, Playlist, SearchResult } from "../provider.js";
+import { createHttpProxyAgent, sanitizeProxyUrl } from "../applemusic/http.js";
 
 export interface SpotifyCreds {
   clientId: string;
@@ -68,18 +69,34 @@ export function isSpotifyUri(url: string): boolean {
 
 export class SpotifyWebApi {
   private getCreds: () => SpotifyCreds;
+  private getProxyUrl: () => string;
   private http: AxiosInstance;
   private auth: AxiosInstance;
+  private customHttp: boolean;
+  private customAuth: boolean;
   private token = "";
   private tokenExpiresAt = 0;
 
   constructor(
     getCreds: () => SpotifyCreds,
-    deps?: { http?: AxiosInstance; auth?: AxiosInstance }
+    deps?: { http?: AxiosInstance; auth?: AxiosInstance; getProxyUrl?: () => string }
   ) {
     this.getCreds = getCreds;
+    this.getProxyUrl = deps?.getProxyUrl ?? (() => "");
+    this.customHttp = Boolean(deps?.http);
+    this.customAuth = Boolean(deps?.auth);
     this.http = deps?.http ?? axios.create({ baseURL: API_BASE, timeout: 15_000 });
     this.auth = deps?.auth ?? axios.create({ baseURL: ACCOUNTS_BASE, timeout: 15_000 });
+  }
+
+  private proxyRequestConfig(isCustomInstance: boolean): Partial<AxiosRequestConfig> {
+    if (isCustomInstance) return {};
+    const proxyUrl = sanitizeProxyUrl(this.getProxyUrl());
+    if (!proxyUrl) return {};
+    return {
+      proxy: false,
+      httpsAgent: createHttpProxyAgent(proxyUrl, 15_000),
+    };
   }
 
   setCreds(_c: SpotifyCreds): void {
@@ -104,6 +121,7 @@ export class SpotifyWebApi {
         "/api/token",
         "grant_type=client_credentials",
         {
+          ...this.proxyRequestConfig(this.customAuth),
           headers: {
             Authorization: `Basic ${basic}`,
             "Content-Type": "application/x-www-form-urlencoded",
@@ -127,6 +145,7 @@ export class SpotifyWebApi {
     if (!token) return null;
     try {
       const { data } = await this.http.get(path, {
+        ...this.proxyRequestConfig(this.customHttp),
         params,
         headers: { Authorization: `Bearer ${token}` },
       });
@@ -175,6 +194,60 @@ export class SpotifyWebApi {
   async getTrack(id: string): Promise<Song | null> {
     const data = await this.get(`/v1/tracks/${id}`);
     return data ? mapSpotifyTrack(data) : null;
+  }
+
+  async getPlaylistDetail(
+    playlistId: string
+  ): Promise<{ id: string; name: string; description: string; coverUrl: string; songCount: number } | null> {
+    const data = await this.get(`/v1/playlists/${playlistId}`, {
+      fields: "id,name,description,images,tracks.total",
+    });
+    if (!data || !data.id) return null;
+    return {
+      id: data.id,
+      name: data.name ?? "Spotify 歌单",
+      description: typeof data.description === "string" ? data.description : "",
+      coverUrl: data.images?.[0]?.url ?? "",
+      songCount: data.tracks?.total ?? 0,
+    };
+  }
+
+  async getAlbumDetailWithTracks(albumId: string): Promise<{
+    id: string;
+    name: string;
+    artist: string;
+    coverUrl: string;
+    songCount: number;
+    songs: Song[];
+  } | null> {
+    const album = await this.get(`/v1/albums/${albumId}`);
+    if (!album || !album.id) return null;
+    const cover = album?.images?.[0]?.url ?? "";
+    const albumName = album?.name ?? "";
+    const artist = artistsToString(album?.artists);
+
+    const songs: Song[] = [];
+    let page = album?.tracks;
+    let offset = ALBUM_PAGE_SIZE;
+    while (page && Array.isArray(page.items)) {
+      for (const t of page.items.filter(Boolean)) {
+        songs.push({ ...mapSpotifyTrack(t), album: albumName, coverUrl: cover });
+      }
+      if (!page.next || songs.length >= MAX_ALBUM_TRACKS || offset >= MAX_ALBUM_TRACKS) break;
+      page = await this.get(`/v1/albums/${albumId}/tracks`, {
+        limit: ALBUM_PAGE_SIZE,
+        offset,
+      });
+      offset += ALBUM_PAGE_SIZE;
+    }
+    return {
+      id: album.id,
+      name: albumName || "Spotify 专辑",
+      artist,
+      coverUrl: cover,
+      songCount: album.total_tracks ?? songs.length,
+      songs: songs.slice(0, MAX_ALBUM_TRACKS),
+    };
   }
 
   async getAlbumTracks(albumId: string): Promise<Song[]> {

@@ -1295,4 +1295,151 @@ describe("music router POST /applemusic/parse-playlist", () => {
   });
 });
 
+describe("music router POST /playlist/parse-url", () => {
+  it("parses native NetEase, QQ, Bilibili playlist URLs as well as Apple Music", async () => {
+    const netease = {
+      platform: "netease",
+      getPlaylistDetail: vi.fn().mockResolvedValue({
+        id: "2829883282",
+        name: "网易云热歌榜",
+        description: "每日更新",
+        coverUrl: "https://img/ne.jpg",
+        songCount: 1,
+      }),
+      getPlaylistSongs: vi.fn().mockResolvedValue([
+        { id: "101", name: "晴天", artist: "周杰伦", album: "叶惠美", duration: 269, coverUrl: "", platform: "netease" },
+      ]),
+    } as unknown as MusicProvider;
+    const qq = {
+      platform: "qq",
+      getPlaylistDetail: vi.fn().mockResolvedValue(null),
+      getPlaylistSongs: vi.fn().mockResolvedValue([
+        { id: "q1", name: "稻香", artist: "周杰伦", album: "魔杰座", duration: 223, coverUrl: "https://img/qq.jpg", platform: "qq" },
+      ]),
+    } as unknown as MusicProvider;
+    const bilibili = {
+      platform: "bilibili",
+      getPlaylistDetail: vi.fn().mockResolvedValue({
+        id: "987654",
+        name: "B站收藏夹",
+        description: "",
+        coverUrl: "",
+        songCount: 1,
+      }),
+      getPlaylistSongs: vi.fn().mockResolvedValue([
+        { id: "BV1abc", name: "翻唱", artist: "UP主", album: "", duration: 200, coverUrl: "", platform: "bilibili" },
+      ]),
+      getVideoParts: vi.fn().mockResolvedValue({
+        bvid: "BV1xx411c7mD",
+        title: "测试合集视频",
+        coverUrl: "https://img/bili.jpg",
+        artist: "测试UP主",
+        parts: [
+          { part: 1, cid: 11, title: "第一集", duration: 120 },
+          { part: 2, cid: 22, title: "第二集", duration: 180 },
+        ],
+      }),
+      getSongDetail: vi.fn().mockResolvedValue({
+        id: "BV1xx411c7mD?p=2",
+        name: "测试合集视频 - P2 第二集",
+        artist: "测试UP主",
+        album: "",
+        duration: 180,
+        coverUrl: "https://img/bili.jpg",
+        platform: "bilibili",
+      }),
+    } as unknown as MusicProvider;
+    const fakeAmService = {
+      parsePlaylist: vi.fn().mockResolvedValue({
+        id: "pl.u-123",
+        name: "AM 歌单",
+        description: "",
+        coverUrl: "",
+        songCount: 1,
+        storefront: "cn",
+        scope: "catalog",
+        tracks: [{ id: "1", name: "七里香", artist: "周杰伦", album: "七里香", duration: 299, coverUrl: "" }],
+      }),
+    } as any;
+
+    const router = createMusicRouter(
+      netease,
+      qq,
+      bilibili,
+      pino({ level: "silent" }),
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      undefined,
+      fakeAmService,
+    );
+    const app = express();
+    app.use(express.json());
+    app.use("/api/music", router);
+
+    const neRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://music.163.com/#/playlist?id=2829883282" });
+    expect(neRes.status).toBe(200);
+    expect(neRes.body.kind).toBe("native");
+    expect(neRes.body.platform).toBe("netease");
+    expect(neRes.body.playlist.name).toBe("网易云热歌榜");
+    expect(neRes.body.playlist.songs).toHaveLength(1);
+
+    // QQ detail missing falls back gracefully to songs
+    const qqRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://y.qq.com/n/ryqq/playlist/8052190267" });
+    expect(qqRes.status).toBe(200);
+    expect(qqRes.body.kind).toBe("native");
+    expect(qqRes.body.platform).toBe("qq");
+    expect(qqRes.body.playlist.coverUrl).toBe("https://img/qq.jpg");
+
+    // Bilibili favlist
+    const bRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://space.bilibili.com/123/favlist?fid=987654" });
+    expect(bRes.status).toBe(200);
+    expect(bRes.body.platform).toBe("bilibili");
+    expect(bRes.body.playlist.name).toBe("B站收藏夹");
+
+    // Bilibili multi-part video URL -> expands all parts with resourceType: "video"
+    const bvRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://www.bilibili.com/video/BV1xx411c7mD" });
+    expect(bvRes.status).toBe(200);
+    expect(bvRes.body.kind).toBe("native");
+    expect(bvRes.body.platform).toBe("bilibili");
+    expect(bvRes.body.resourceType).toBe("video");
+    expect(bvRes.body.playlist.songs).toHaveLength(2);
+    expect(bvRes.body.playlist.songs[0].id).toBe("BV1xx411c7mD?p=1");
+
+    // Bilibili video URL with explicit ?p=2 -> returns exact part
+    const bvPartRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://www.bilibili.com/video/BV1xx411c7mD?p=2" });
+    expect(bvPartRes.status).toBe(200);
+    expect(bvPartRes.body.resourceType).toBe("video");
+    expect(bvPartRes.body.playlist.songs).toHaveLength(1);
+    expect(bvPartRes.body.playlist.songs[0].id).toBe("BV1xx411c7mD?p=2");
+
+    // Apple Music
+    const amRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://music.apple.com/cn/playlist/test/pl.u-123" });
+    expect(amRes.status).toBe(200);
+    expect(amRes.body.kind).toBe("applemusic");
+    expect(amRes.body.playlist.name).toBe("AM 歌单");
+
+    // Unrecognized link -> 400
+    const badRes = await request(app)
+      .post("/api/music/playlist/parse-url")
+      .send({ url: "https://example.com/hello" });
+    expect(badRes.status).toBe(400);
+  });
+});
+
 

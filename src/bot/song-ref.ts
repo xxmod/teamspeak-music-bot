@@ -3,6 +3,13 @@ export {
   parseAppleMusicPlaylistUrl,
   type AppleMusicPlaylistRef,
 } from "../music/applemusic/types.js";
+export {
+  parseSpotifyUrl,
+  findSpotifyShortLink,
+  isSpotifyInput,
+  type SpotifyLinkRef,
+  type SpotifyResourceType,
+} from "../music/spotify/link-parser.js";
 
 /**
  * Parsing helpers for picking an EXACT song in a !play / !add / !playnext query,
@@ -72,12 +79,26 @@ export function parseSongRef(raw: string): SongRef | null {
   // BiliBili BV id, bare or inside a bilibili URL (NetEase ids are numeric, so
   // a "BV..." token never collides with them).
   const bv = /BV[0-9A-Za-z]{8,12}/.exec(q);
-  if (bv && (/^BV[0-9A-Za-z]{8,12}$/.test(q) || /bilibili\.com|b23\.tv/i.test(q))) {
+  if (bv && (/^BV[0-9A-Za-z]{8,12}(?:\?p=\d+)?$/i.test(q) || /bilibili\.com|b23\.tv/i.test(q))) {
     // Extract the query attached to this BV id, including in [URL=...] tags.
     const suffix = q.slice(bv.index + bv[0].length);
     const query = /^\/?\?([^#\s[\]]*)/.exec(suffix)?.[1];
     const page = new URLSearchParams(query).get("p");
     return { id: page && /^\d+$/.test(page) ? `${bv[0]}?p=${page}` : bv[0], platform: "bilibili" };
+  }
+
+  // BiliBili legacy av URL (bilibili.com/video/av12345).
+  if (/bilibili\.com/i.test(q)) {
+    const av = /\/video\/av(\d+)/i.exec(q);
+    if (av) {
+      const suffix = q.slice(av.index + av[0].length);
+      const query = /^\/?\?([^#\s[\]]*)/.exec(suffix)?.[1];
+      const page = new URLSearchParams(query).get("p");
+      return {
+        id: page && /^\d+$/.test(page) ? `av${av[1]}?p=${page}` : `av${av[1]}`,
+        platform: "bilibili",
+      };
+    }
   }
 
   // NetEase song URL. Only treat `id=N` as a SONG id when the URL is not a
@@ -111,7 +132,7 @@ export function parseSelectionIndex(raw: string): number | null {
 
 export interface PlaylistRef {
   id: string;
-  platform: "netease" | "qq" | "youtube";
+  platform: "netease" | "qq" | "youtube" | "bilibili" | "kugou";
 }
 
 /** Drop the [URL]…[/URL] BBCode the TeamSpeak client wraps around pasted links. */
@@ -144,6 +165,21 @@ export function parsePlaylistRef(raw: string): PlaylistRef | null {
     if (m) return { id: m[1], platform: "youtube" };
   }
 
+  if (/bilibili\.com/i.test(q)) {
+    const m =
+      /\/favlist\b[^#\s]*[?&]fid=(\d+)/i.exec(q) ??
+      /\/medialist\/(?:detail|play)\/ml(\d+)/i.exec(q) ??
+      /\/list\/ml(\d+)/i.exec(q);
+    if (m) return { id: m[1], platform: "bilibili" };
+  }
+
+  if (/kugou\.com/i.test(q)) {
+    const m =
+      /[?&](?:global_collection_id|gcid)=(collection_[\w-]+)/i.exec(q) ??
+      /\/(collection_[\w-]+)/i.exec(q);
+    if (m) return { id: m[1], platform: "kugou" };
+  }
+
   return null;
 }
 
@@ -156,7 +192,8 @@ export function findShareShortLink(raw: string): string | null {
   const q = stripUrlBBCode(raw ?? "");
   const m =
     /https?:\/\/163cn\.(?:tv|link)\/[0-9A-Za-z]+/i.exec(q) ??
-    /https?:\/\/c\d*\.y\.qq\.com\/base\/fcgi-bin\/u\?__=[0-9A-Za-z]+/i.exec(q);
+    /https?:\/\/c\d*\.y\.qq\.com\/base\/fcgi-bin\/u\?__=[0-9A-Za-z]+/i.exec(q) ??
+    /https?:\/\/b23\.tv\/[0-9A-Za-z_-]+/i.exec(q);
   return m ? m[0] : null;
 }
 

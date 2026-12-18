@@ -87,8 +87,11 @@ async function main() {
   // Only feed credentials when enabled — otherwise the provider has no creds,
   // hasCreds() is false, search returns empty, and getAuthStatus() is loggedIn:false,
   // so setting a Client ID/Secret alone (enabled:false) never activates Spotify.
-  if (config.spotify.enabled && config.spotify.clientId) {
+  if (config.spotify.clientId) {
     spotifyProvider.setCreds(config.spotify.clientId, config.spotify.clientSecret);
+  }
+  if (config.spotify.proxyUrl) {
+    spotifyProvider.setProxyUrl(config.spotify.proxyUrl);
   }
 
   const qqStore = createQqSessionStore(path.join(COOKIE_DIR, "qq-session.json"), path.join(COOKIE_DIR, "qq.json"));

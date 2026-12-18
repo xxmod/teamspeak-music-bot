@@ -46,6 +46,13 @@ describe("buildSpotifyPayload", () => {
     const { spotify } = buildSpotifyPayload(form({ backend: "librespot" }));
     expect(spotify.backend).toBe("librespot");
   });
+
+  it("includes trimmed proxyUrl when provided and omits when undefined", () => {
+    const omitted = buildSpotifyPayload(form());
+    expect("proxyUrl" in omitted.spotify).toBe(false);
+    const set = buildSpotifyPayload(form({ proxyUrl: "  http://127.0.0.1:42251  " }));
+    expect(set.spotify.proxyUrl).toBe("http://127.0.0.1:42251");
+  });
 });
 
 describe("parseSpotifyRedirect", () => {

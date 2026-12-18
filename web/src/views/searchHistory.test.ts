@@ -2,13 +2,16 @@ import { describe, it, expect, beforeEach } from "vitest";
 import {
   SEARCH_HISTORY_MAX,
   SEARCH_HISTORY_STORAGE_KEY,
+  GUEST_SEARCH_HISTORY_ENABLED_KEY,
   clearStoredHistory,
   historyForPlatform,
   loadHistory,
   parseHistory,
   pushHistory,
+  readGuestSearchHistoryEnabled,
   removeHistory,
   sameEntry,
+  saveGuestSearchHistoryEnabled,
   saveHistory,
   serializeHistory,
   type SearchHistoryEntry,
@@ -184,6 +187,28 @@ describe("search history", () => {
     it("compares platform and case-insensitive query", () => {
       expect(sameEntry(entry("Hello", "qq"), " hello ", "qq")).toBe(true);
       expect(sameEntry(entry("Hello", "qq"), "hello", "netease")).toBe(false);
+    });
+  });
+
+  describe("guest searchHistoryEnabled preference", () => {
+    it("defaults to true and persists false/true toggles", () => {
+      expect(readGuestSearchHistoryEnabled(storage)).toBe(true);
+      saveGuestSearchHistoryEnabled(false, storage);
+      expect(storage.dump()[GUEST_SEARCH_HISTORY_ENABLED_KEY]).toBe("0");
+      expect(readGuestSearchHistoryEnabled(storage)).toBe(false);
+      saveGuestSearchHistoryEnabled(true, storage);
+      expect(readGuestSearchHistoryEnabled(storage)).toBe(true);
+    });
+
+    it("falls back to true when storage is null or throws", () => {
+      expect(readGuestSearchHistoryEnabled(null)).toBe(true);
+      const hostile = {
+        getItem: () => { throw new Error("denied"); },
+        setItem: () => { throw new Error("denied"); },
+        removeItem: () => { throw new Error("denied"); },
+      };
+      expect(readGuestSearchHistoryEnabled(hostile)).toBe(true);
+      expect(() => saveGuestSearchHistoryEnabled(false, hostile)).not.toThrow();
     });
   });
 });

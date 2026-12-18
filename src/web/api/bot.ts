@@ -50,8 +50,11 @@ export function createBotRouter(
   // R2-4: the process-wide Web API SEARCH provider. Boot only wires creds when
   // spotify.enabled is already true, so a fresh install that enables Spotify via
   // Settings must push creds here too, or search stays empty until a restart.
-  // Structural type = SpotifyProvider.setCreds.
-  spotifyProvider?: { setCreds(clientId: string, clientSecret: string): void },
+  // Structural type = SpotifyProvider.setCreds (+ optional setProxyUrl).
+  spotifyProvider?: {
+    setCreds(clientId: string, clientSecret: string): void;
+    setProxyUrl?(proxyUrl: string): void;
+  },
   // The live JellyfinProvider, so a Settings save re-points the connection
   // without a restart (configure() drops the cached token only when
   // credential-relevant fields actually changed). Structural type =
@@ -71,6 +74,7 @@ export function createBotRouter(
     deviceName: config.spotify.deviceName,
     bitrate: config.spotify.bitrate,
     hasClientSecret: config.spotify.clientSecret.length > 0,
+    proxyUrl: maskProxyUrl(config.spotify.proxyUrl ?? ""),
   });
 
   // Masked jellyfin view: password and apiKey are write-only — only their
@@ -234,6 +238,32 @@ export function createBotRouter(
       };
     }
 
+    let nextSpotifyProxyUrl: string | undefined;
+    const rawSpForProxy = req.body?.spotify;
+    if (
+      rawSpForProxy &&
+      typeof rawSpForProxy === "object" &&
+      !Array.isArray(rawSpForProxy) &&
+      typeof rawSpForProxy.proxyUrl === "string"
+    ) {
+      const curSpProxy = config.spotify.proxyUrl ?? "";
+      const trimmedSpProxy = rawSpForProxy.proxyUrl.trim();
+      if (!trimmedSpProxy) {
+        nextSpotifyProxyUrl = "";
+      } else if (curSpProxy && trimmedSpProxy === maskProxyUrl(curSpProxy)) {
+        nextSpotifyProxyUrl = curSpProxy;
+      } else {
+        const valid = sanitizeAppleMusicProxyUrl(trimmedSpProxy);
+        if (!valid) {
+          res.status(400).json({
+            error: "Spotify 代理地址格式无效，请使用 http:// 或 https:// 开头",
+          });
+          return;
+        }
+        nextSpotifyProxyUrl = valid;
+      }
+    }
+
     const sub = req.body?.subsonic;
     const subsonic = sub && typeof sub === "object" && !Array.isArray(sub)
       ? mergeSubsonicConfig(config.subsonic, sub)
@@ -384,6 +414,9 @@ export function createBotRouter(
       if (typeof sp.bitrate === "number" && VALID_BITRATES.includes(sp.bitrate)) {
         t.bitrate = sp.bitrate;
       }
+      if (nextSpotifyProxyUrl !== undefined) {
+        t.proxyUrl = nextSpotifyProxyUrl;
+      }
     }
 
     // Partial-merge the jellyfin block (same contract as spotify): invalid
@@ -489,6 +522,7 @@ export function createBotRouter(
       // work without a restart. Uses the post-merge values so a masked/omitted
       // secret keeps the stored one. The secret is never logged.
       spotifyProvider?.setCreds(config.spotify.clientId, config.spotify.clientSecret);
+      spotifyProvider?.setProxyUrl?.(config.spotify.proxyUrl ?? "");
     }
 
     // Guest-mode changed: tear down / re-scope in-flight guest WS sockets so a

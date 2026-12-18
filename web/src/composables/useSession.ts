@@ -1,4 +1,8 @@
 import { ref, computed, readonly } from "vue";
+import {
+  readGuestSearchHistoryEnabled,
+  saveGuestSearchHistoryEnabled,
+} from "../views/searchHistory.js";
 
 interface User {
   id: string;
@@ -8,9 +12,11 @@ interface User {
   bots?: "all" | string[];
   guest?: Record<string, boolean> | null;
   accentColor?: string | null;
+  searchHistoryEnabled?: boolean | null;
 }
 
 const currentUser = ref<User | null>(null);
+const guestSearchHistoryEnabled = ref<boolean>(readGuestSearchHistoryEnabled());
 const needsSetup = ref<boolean | null>(null); // null = unknown / not fetched yet
 const guestAllowed = ref(false);
 const turnstileEnabled = ref(false);
@@ -145,6 +151,29 @@ async function saveAccentColor(accentColor: string): Promise<void> {
   }
 }
 
+async function saveSearchHistoryEnabled(enabled: boolean): Promise<void> {
+  const u = currentUser.value;
+  if (!u || u.role === 'guest') {
+    guestSearchHistoryEnabled.value = enabled;
+    saveGuestSearchHistoryEnabled(enabled);
+    return;
+  }
+  const userId = u.id;
+  const res = await fetch('/api/session/preferences', {
+    method: 'PUT', credentials: 'same-origin',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ searchHistoryEnabled: enabled }),
+  });
+  if (!res.ok) throw new Error('搜索历史设置保存失败，请稍后重试。');
+  const saved = await res.json();
+  if (currentUser.value?.id === userId && currentUser.value) {
+    currentUser.value = {
+      ...currentUser.value,
+      searchHistoryEnabled: saved.searchHistoryEnabled !== false,
+    };
+  }
+}
+
 function can(cap: string): boolean {
   const u = currentUser.value;
   return !!u && (u.role === "admin" || (u.capabilities ?? []).includes(cap));
@@ -172,6 +201,11 @@ export function useSession() {
     isAuthenticated: computed(() => currentUser.value !== null),
     isAdmin: computed(() => currentUser.value?.role === 'admin'),
     isGuest: computed(() => currentUser.value?.role === 'guest'),
+    searchHistoryEnabled: computed(() => {
+      const u = currentUser.value;
+      if (!u || u.role === 'guest') return guestSearchHistoryEnabled.value;
+      return u.searchHistoryEnabled !== false;
+    }),
     ready: readonly(ready),
     refresh,
     refreshNeedsSetup,
@@ -180,6 +214,7 @@ export function useSession() {
     setup,
     continueAsGuest,
     saveAccentColor,
+    saveSearchHistoryEnabled,
     can,
     guestCan,
     canControlBot,

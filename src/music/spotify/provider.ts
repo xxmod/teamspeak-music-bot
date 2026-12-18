@@ -3,6 +3,7 @@ import type {
   Song,
   SongUrlResult,
   Playlist,
+  PlaylistDetail,
   Album,
   SearchResult,
   LyricLine,
@@ -15,15 +16,32 @@ export class SpotifyProvider implements MusicProvider {
   readonly platform = "spotify" as const;
   private api: SpotifyWebApi;
   private creds: SpotifyCreds = { clientId: "", clientSecret: "" };
+  private proxyUrl = "";
   private quality = "320";
 
   constructor(api?: SpotifyWebApi) {
-    this.api = api ?? new SpotifyWebApi(() => this.creds);
+    this.api =
+      api ??
+      new SpotifyWebApi(() => this.creds, {
+        getProxyUrl: () => this.proxyUrl,
+      });
   }
 
   setCreds(clientId: string, clientSecret: string): void {
     this.creds = { clientId: clientId ?? "", clientSecret: clientSecret ?? "" };
     this.api.setCreds(this.creds);
+  }
+
+  setProxyUrl(proxyUrl: string): void {
+    this.proxyUrl = typeof proxyUrl === "string" ? proxyUrl.trim() : "";
+  }
+
+  getProxyUrl(): string {
+    return this.proxyUrl;
+  }
+
+  getWebApi(): SpotifyWebApi {
+    return this.api;
   }
 
   async search(query: string, limit = 20): Promise<SearchResult> {
@@ -49,6 +67,10 @@ export class SpotifyProvider implements MusicProvider {
 
   async getPlaylistSongs(playlistId: string): Promise<Song[]> {
     return this.api.getPlaylistTracks(playlistId);
+  }
+
+  async getPlaylistDetail(playlistId: string): Promise<PlaylistDetail | null> {
+    return this.api.getPlaylistDetail(playlistId);
   }
 
   async getAlbumSongs(albumId: string): Promise<Song[]> {

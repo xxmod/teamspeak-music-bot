@@ -513,6 +513,7 @@ describe("spotify config", () => {
       clientSecret: "",
       deviceName: "TSMusicBot",
       bitrate: 320,
+      proxyUrl: "",
     });
   });
 
@@ -557,7 +558,18 @@ describe("spotify config", () => {
       clientSecret: "def",
       deviceName: "MyBot",
       bitrate: 160,
+      proxyUrl: "",
     });
+  });
+
+  it("loadConfig preserves valid spotify.proxyUrl and rejects invalid schemes", () => {
+    const dir = mkdtempSync(join(tmpdir(), "cfg-"));
+    const p = join(dir, "config.json");
+    writeFileSync(p, JSON.stringify({ spotify: { proxyUrl: "http://127.0.0.1:42251" } }));
+    expect(loadConfig(p).spotify.proxyUrl).toBe("http://127.0.0.1:42251");
+
+    writeFileSync(p, JSON.stringify({ spotify: { proxyUrl: "socks5://127.0.0.1:1080" } }));
+    expect(loadConfig(p).spotify.proxyUrl).toBe("");
   });
 });
 

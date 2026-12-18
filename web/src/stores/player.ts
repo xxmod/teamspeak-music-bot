@@ -714,23 +714,31 @@ export const usePlayerStore = defineStore('player', {
       }
     },
 
-    async playPlaylist(playlistId: string, platform = 'netease') {
+    async playPlaylist(playlistId: string, platform = 'netease', mode: 'replace' | 'append' = 'replace') {
       const botId = await this.ensureActiveBot();
       if (!botId) {
         this.notify('未检测到可用的音乐机器人，请先确保机器人已启动并连接', 'error');
         return;
       }
-      this.notify('正在加载并播放歌单...', 'info');
+      this.notify(mode === 'append' ? '正在追加歌单到队列...' : '正在加载并播放歌单...', 'info');
       try {
-        const res = await axios.post(`/api/player/${botId}/play-playlist`, { playlistId, platform });
+        const res = await axios.post(`/api/player/${botId}/play-playlist`, { playlistId, platform, mode });
         if (res.data?.message) {
           this.notify(res.data.message, res.data.ok === false ? 'error' : 'success');
         }
-        if (res.data?.ok === true) void this.syncElapsed(botId);
+        if (res.data?.ok === true) {
+          this.fetchQueue();
+          if (mode === 'replace') void this.syncElapsed(botId);
+        }
       } catch (e: any) {
         // A 403 here means a guest lacks the "play entire collection" permission
         // (issue #103) — surface it instead of failing silently.
-        this.notify(e?.response?.status === 403 ? '没有权限播放整个歌单' : '播放歌单失败', 'error');
+        this.notify(
+          e?.response?.status === 403
+            ? (mode === 'append' ? '没有权限追加整个歌单' : '没有权限播放整个歌单')
+            : (mode === 'append' ? '追加歌单失败' : '播放歌单失败'),
+          'error',
+        );
       }
     },
 
