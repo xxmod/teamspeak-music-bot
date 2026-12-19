@@ -300,6 +300,15 @@ export class NeteaseProvider implements MusicProvider {
     return { songs, playlists, albums, artists };
   }
 
+  /** Lightweight song-only search (1 /cloudsearch request instead of 4). */
+  async searchSongs(query: string, limit = 20, offset = 0): Promise<Song[]> {
+    const cookie = this.cookieParams;
+    const songRes = await this.api.get("/cloudsearch", {
+      params: { keywords: query, type: 1, limit, offset, ...cookie },
+    });
+    return mapNeteaseSongs(songRes.data?.result?.songs);
+  }
+
   async getSongUrl(songId: string, quality?: string, options?: SongUrlRequestOptions): Promise<SongUrlResult | null> {
     const level = quality ?? this.quality;
     const parsed = parseNeteaseCookie(this.cookie);

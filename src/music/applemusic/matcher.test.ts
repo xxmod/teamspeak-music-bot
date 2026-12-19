@@ -323,4 +323,164 @@ describe("CrossPlatformTrackMatcher", () => {
     expect(kugou.getSongUrl).toHaveBeenCalledTimes(1);
     expect(res?.platform).toBe("qq");
   });
+
+  it("rejects unrelated same-title songs by wrong artist and unrelated songs by same artist", () => {
+    // Wrong artist, exact same title & duration (e.g. Mistakes - Celeina Ann vs Masetti)
+    expect(
+      scoreCandidate(
+        { id: "1", name: "Mistakes", artist: "Celeina Ann & Foux", album: "Mistakes - Single", duration: 182, coverUrl: "" },
+        makeSong({ id: "k1", name: "Mistakes", artist: "Masetti、Mass of Man", album: "Mistakes", duration: 183, platform: "kugou" }),
+      ),
+    ).toBe(0);
+
+    // Cross-script false collision (Homeless - Ed Sheeran vs Korean idol HOMELESS - 姜昇润, same 211s, diff album)
+    expect(
+      scoreCandidate(
+        { id: "2", name: "Homeless", artist: "Ed Sheeran", album: "Loose Change - EP", duration: 211, coverUrl: "" },
+        makeSong({ id: "k2", name: "HOMELESS", artist: "姜昇润", album: "PAGE 2", duration: 211, platform: "kugou" }),
+      ),
+    ).toBe(0);
+
+    // Same artist, completely different song with identical duration (305 vs If I Can't Have You)
+    expect(
+      scoreCandidate(
+        { id: "3", name: "305", artist: "Shawn Mendes", album: "Wonder", duration: 189, coverUrl: "" },
+        makeSong({ id: "k3", name: "If I Can't Have You", artist: "Shawn Mendes", album: "If I Can't Have You", duration: 190, platform: "kugou" }),
+      ),
+    ).toBe(0);
+
+    // Bootleg upload cramming real artist into title under uploader name
+    expect(
+      scoreCandidate(
+        { id: "4", name: "YOUTH", artist: "Troye Sivan", album: "Blue Neighbourhood", duration: 185, coverUrl: "" },
+        makeSong({ id: "k4", name: "YOUTH -Troye Sivan", artist: "听友84922537", album: "", duration: 185, platform: "kugou" }),
+      ),
+    ).toBe(0);
+
+    // Unrelated remix sharing only remixer suffix
+    expect(
+      scoreCandidate(
+        { id: "5", name: "Go Solo (with Tom Rosenthal) [Niklas Ibach Remix]", artist: "Niklas Ibach", album: "Go Solo", duration: 196, coverUrl: "" },
+        makeSong({ id: "k5", name: "Neopolitan Dreams (Niklas Ibach Remix)", artist: "Lisa Mitchell、Niklas Ibach", album: "Neopolitan Dreams", duration: 227, platform: "kugou" }),
+      ),
+    ).toBe(0);
+  });
+
+  it("folds diacritics/NFD, checks candidate album version tags, rejects huge duration gaps, and rescues cross-script aliases", () => {
+    // Polish ł diacritic fold
+    expect(
+      scoreCandidate(
+        { id: "d1", name: "Let You Down", artist: "Dawid Podsiadło", album: "Let You Down - Single", duration: 227, coverUrl: "" },
+        makeSong({ id: "k1", name: "Let You Down", artist: "Dawid Podsiadlo", album: "Let You Down", duration: 227, platform: "kugou" }),
+      ),
+    ).toBeGreaterThanOrEqual(95);
+
+    // Orchestral version beats plain studio version cleanly
+    const orchSrc: AppleMusicTrack = { id: "o1", name: "golden hour (Orchestral Version)", artist: "JVKE", album: "Bose x NME: C23", duration: 211, coverUrl: "" };
+    const orchScore = scoreCandidate(orchSrc, makeSong({ name: "golden hour (Orchestral Version)", artist: "JVKE", duration: 211 }));
+    const plainScore = scoreCandidate(orchSrc, makeSong({ name: "golden hour", artist: "JVKE", duration: 209 }));
+    expect(orchScore).toBeGreaterThan(plainScore + 20);
+
+    // Live in candidate album + 140s duration gap is rejected
+    expect(
+      scoreCandidate(
+        { id: "l1", name: "Found What I've Been Looking For", artist: "Tom Grennan", album: "Lighting Matches (Deluxe)", duration: 191, coverUrl: "" },
+        makeSong({ name: "Found What I've Been Looking For", artist: "Tom Grennan", album: "City Sessions - Live", duration: 51, platform: "kugou" }),
+      ),
+    ).toBeLessThan(MATCH_MIN_SCORE);
+
+    // Huge remix duration gap (494s vs 218s) is rejected
+    expect(
+      scoreCandidate(
+        { id: "r1", name: "This Fffire (Playgroup Remix)", artist: "Franz Ferdinand", album: "This Fffire - Single", duration: 494, coverUrl: "" },
+        makeSong({ name: "This fffire (New Version)", artist: "Franz Ferdinand", album: "This fffire", duration: 218, platform: "kugou" }),
+      ),
+    ).toBeLessThan(MATCH_MIN_SCORE);
+
+    // Cross-script rescues (Utada <-> 宇多田ヒカル same album; 大卫・葛瑞特 <-> David Garrett; 不想起床 <-> Never Gonna Leave This Bed same album & exact duration)
+    expect(
+      scoreCandidate(
+        { id: "u1", name: "One Last Kiss", artist: "Utada", album: "One Last Kiss", duration: 252, coverUrl: "" },
+        makeSong({ name: "One Last Kiss", artist: "宇多田ヒカル", album: "One Last Kiss", duration: 252 }),
+      ),
+    ).toBeGreaterThanOrEqual(80);
+    expect(
+      scoreCandidate(
+        { id: "v1", name: "Viva La Vida", artist: "大卫・葛瑞特", album: "Unlimited - Greatest Hits", duration: 256, coverUrl: "" },
+        makeSong({ name: "Viva La Vida", artist: "David Garrett", album: "Music", duration: 256, platform: "kugou" }),
+      ),
+    ).toBeGreaterThanOrEqual(80);
+    expect(
+      scoreCandidate(
+        { id: "m1", name: "不想起床", artist: "Maroon 5", album: "Hands All Over (Deluxe Asia Tour Edition)", duration: 197, coverUrl: "" },
+        makeSong({ name: "Never Gonna Leave This Bed", artist: "Maroon 5", album: "Hands All Over (Deluxe)", duration: 197 }),
+      ),
+    ).toBeGreaterThanOrEqual(75);
+    expect(
+      scoreCandidate(
+        { id: "g1", name: "A Mi Manera (Comme D'Habitude)", artist: "吉普赛国王合唱团", album: "Gipsy Kings", duration: 232, coverUrl: "" },
+        makeSong({ name: "A Mi Manera (Album Version)", artist: "Gipsy Kings", album: "Gipsy Kings", duration: 231, platform: "kugou" }),
+      ),
+    ).toBeGreaterThanOrEqual(75);
+  });
+
+  it("retries with core title, reversed artist+title, and album Latin artist hint when primary search misses", async () => {
+    const cfg: BotConfig = getDefaultConfig();
+    cfg.appleMusic.matchOrder = ["kugou"];
+    const queries: string[] = [];
+    const kugou = {
+      platform: "kugou" as const,
+      search: vi.fn(async (q: string) => {
+        queries.push(q);
+        if (q === "Maximillian Beautiful Scars") {
+          return {
+            songs: [makeSong({ id: "kg-ok", name: "Beautiful Scars", artist: "Maximillian", duration: 194, platform: "kugou", vip: false })],
+            albums: [],
+            playlists: [],
+          };
+        }
+        return {
+          songs: [makeSong({ id: "kg-bad", name: "beautiful scars.", artist: "marcé.", duration: 181, platform: "kugou", vip: false })],
+          albums: [],
+          playlists: [],
+        };
+      }),
+      getSongUrl: vi.fn(async () => ({ url: "https://kugou.example/ok.mp3" })),
+    } as unknown as MusicProvider;
+
+    const matcher = new CrossPlatformTrackMatcher({
+      providers: { kugou },
+      getConfig: () => cfg,
+    });
+
+    const hit = await matcher.matchTrack(
+      { id: "bs1", name: "Beautiful Scars", artist: "Maximillian", album: "Beautiful Scars - Single", duration: 195, coverUrl: "" },
+      { verifyPlayable: false },
+    );
+    expect(hit?.song.id).toBe("kg-ok");
+    expect(queries).toEqual(["Beautiful Scars Maximillian", "Maximillian Beautiful Scars"]);
+  });
+
+  it("prefers provider.searchSongs over full provider.search when available", async () => {
+    const cfg: BotConfig = getDefaultConfig();
+    cfg.appleMusic.matchOrder = ["netease"];
+    const netease = {
+      platform: "netease" as const,
+      search: vi.fn(),
+      searchSongs: vi.fn(async () => [
+        makeSong({ id: "ne-light", platform: "netease", vip: false }),
+      ]),
+      getSongUrl: vi.fn(async () => ({ url: "https://netease.example/ok.mp3" })),
+    } as unknown as MusicProvider;
+
+    const matcher = new CrossPlatformTrackMatcher({
+      providers: { netease },
+      getConfig: () => cfg,
+    });
+
+    const hit = await matcher.matchTrack(sampleTrack, { verifyPlayable: false });
+    expect(hit?.song.id).toBe("ne-light");
+    expect(netease.searchSongs).toHaveBeenCalledWith("晴天 周杰伦", 10);
+    expect(netease.search).not.toHaveBeenCalled();
+  });
 });

@@ -199,6 +199,8 @@ export interface MusicProvider {
   readonly platform: Platform;
 
   search(query: string, limit?: number, offset?: number): Promise<SearchResult>;
+  /** Lightweight single-type song search (avoids extra album/playlist/artist calls). */
+  searchSongs?(query: string, limit?: number, offset?: number): Promise<Song[]>;
   getSongUrl(songId: string, quality?: string, options?: SongUrlRequestOptions): Promise<SongUrlResult | null>;
   setQuality(quality: string): void;
   getQuality(): string;

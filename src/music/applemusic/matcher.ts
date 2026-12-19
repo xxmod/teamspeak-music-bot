@@ -168,6 +168,7 @@ const TRAD_TO_SIMP_PAIRS: ReadonlyArray<[string, string]> = [
   ["庾", "庾"], ["終", "终"], ["暨", "暨"], ["居", "居"], ["衡", "衡"], ["步", "步"],
   ["都", "都"], ["耿", "耿"], ["滿", "满"], ["弘", "弘"], ["匡", "匡"], ["國", "国"],
   ["文", "文"], ["寇", "寇"], ["廣", "广"], ["祿", "禄"], ["闕", "阙"], ["東", "东"],
+  ["暉", "晖"], ["賽", "赛"], ["鬱", "郁"], ["臺", "台"],
   ["歐", "欧"], ["殳", "殳"], ["沃", "沃"], ["利", "利"], ["蔚", "蔚"], ["越", "越"],
   ["夔", "夔"], ["隆", "隆"], ["師", "师"], ["鞏", "巩"], ["厙", "厍"], ["聶", "聂"],
   ["晁", "晁"], ["勾", "勾"], ["敖", "敖"], ["融", "融"], ["冷", "冷"], ["訾", "訾"],
@@ -200,9 +201,30 @@ function toHalfWidth(input: string): string {
     .replace(/[\uFF01-\uFF5E]/g, (ch) => String.fromCharCode(ch.charCodeAt(0) - 0xfee0));
 }
 
+function decodeBasicEntities(input: string): string {
+  return input
+    .replace(/&amp;/gi, "&")
+    .replace(/&lt;/gi, "<")
+    .replace(/&gt;/gi, ">")
+    .replace(/&quot;/gi, '"')
+    .replace(/&#x27;|&#39;/gi, "'");
+}
+
+function foldDiacritics(input: string): string {
+  return input
+    .normalize("NFD")
+    .replace(/\p{M}/gu, "")
+    .replace(/[łŁ]/g, "l")
+    .replace(/[øØ]/g, "o")
+    .replace(/[đĐ]/g, "d")
+    .replace(/ß/g, "ss")
+    .replace(/[æÆ]/g, "ae")
+    .replace(/[œŒ]/g, "oe");
+}
+
 export function normalizeText(input: string): string {
   if (!input) return "";
-  return toSimplifiedChinese(toHalfWidth(input))
+  return foldDiacritics(toSimplifiedChinese(toHalfWidth(decodeBasicEntities(input))))
     .toLowerCase()
     .replace(/[’‘`´]/g, "'")
     .replace(/[“”]/g, '"')
@@ -217,12 +239,12 @@ export function normalizeText(input: string): string {
  */
 export function cleanTrackTitle(title: string): string {
   if (!title) return "";
-  let s = toSimplifiedChinese(toHalfWidth(title)).trim();
+  let s = toSimplifiedChinese(toHalfWidth(decodeBasicEntities(title))).trim();
 
   // Remove parenthetical/bracketed feat / remaster / deluxe / explicit / version tags
   s = s.replace(
     /\s*[\(\[【（]\s*(?:(?:feat\.?|ft\.?|featuring)\b[^)\]】）]*|(?:(?:\d{4}\s*)?remaster(?:ed)?|deluxe|explicit|single\s+version|album\s+version|radio\s+edit|original\s+mix|bonus\s+track|apple\s+digital\s+master|clean|mono|stereo)[^)\]】）]*)\s*[\)\]】）]/gi,
-    "",
+    " ",
   );
   // Remove trailing bare "feat. ..." / "ft. ..."
   s = s.replace(/\s+(?:feat\.?|ft\.?|featuring)\s+.+$/i, "");
@@ -235,11 +257,21 @@ export function cleanTrackTitle(title: string): string {
   return s.replace(/\s+/g, " ").trim();
 }
 
-/** Strip any trailing parenthetical subtitle for secondary title comparison. */
+/** Strip any parenthetical subtitle for secondary title comparison & fallback search. */
 export function coreTrackTitle(title: string): string {
   const cleaned = cleanTrackTitle(title);
   const stripped = cleaned.replace(/\s*[\(\[【（][^)\]】）]*[\)\]】）]\s*/g, " ").trim();
   return normalizeText(stripped || cleaned);
+}
+
+/** Raw (display-case, diacritic-folded) title without parenthetical subtitles, suitable for search queries. */
+function coreTitleForQuery(title: string): string {
+  const cleaned = cleanTrackTitle(title);
+  const stripped = cleaned
+    .replace(/\s*[\(\[【（][^)\]】）]*[\)\]】）]\s*/g, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+  return foldDiacritics(stripped || cleaned);
 }
 
 export type VersionTag =
@@ -249,12 +281,16 @@ export type VersionTag =
   | "instrumental"
   | "cover"
   | "acoustic"
-  | "piano";
+  | "piano"
+  | "orchestral"
+  | "demo"
+  | "slowed"
+  | "radio_edit";
 
 export function extractVersionTags(text: string): Set<VersionTag> {
   const tags = new Set<VersionTag>();
   if (!text) return tags;
-  const s = toSimplifiedChinese(toHalfWidth(text)).toLowerCase();
+  const s = foldDiacritics(toSimplifiedChinese(toHalfWidth(decodeBasicEntities(text)))).toLowerCase();
 
   if (/(?:\blive\b|现场|演唱会|音乐会|巡演|unplugged)/i.test(s)) tags.add("live");
   if (/(?:\bremix\b|混音|电音版|电音)/i.test(s)) tags.add("remix");
@@ -265,6 +301,12 @@ export function extractVersionTags(text: string): Set<VersionTag> {
   if (/(?:翻唱|\bcover\b)/i.test(s)) tags.add("cover");
   if (/(?:\bacoustic\b|木吉他|不插电)/i.test(s)) tags.add("acoustic");
   if (/(?:\bpiano\b|钢琴版|钢琴曲)/i.test(s)) tags.add("piano");
+  if (/(?:\borchestral\b|\bsymphon(?:y|ic)\b|交响|管弦)/i.test(s)) tags.add("orchestral");
+  if (/(?:\bdemo\b|小样)/i.test(s)) tags.add("demo");
+  if (/(?:\bslowed\b|\bsped\s*up\b|\bspeed\s*up\b|\bnightcore\b|降调|升调|倍速|加速版)/i.test(s)) {
+    tags.add("slowed");
+  }
+  if (/\bradio\s+edit\b/i.test(s)) tags.add("radio_edit");
 
   return tags;
 }
@@ -325,8 +367,26 @@ export function diceSimilarity(a: string, b: string): number {
   return (2 * intersection) / (s1.length - 1 + (s2.length - 1));
 }
 
+function extractLatinAlbumArtistHint(album: string): string {
+  if (!album) return "";
+  const cleaned = foldDiacritics(
+    album
+      .replace(/\s*[\(\[【（][^)\]】）]*[\)\]】）]\s*/g, " ")
+      .replace(/\s*-\s*(?:single|ep)\s*$/i, "")
+      .trim(),
+  );
+  if (!cleaned || hasCjk(cleaned) || !/[a-zA-Z]/.test(cleaned)) return "";
+  if (cleaned.length > 40) return "";
+  return cleaned;
+}
+
 /**
  * Multi-dimensional candidate scoring (0..100, pass threshold = 42).
+ *
+ * Enforces relevance gates so completely wrong songs by the same artist
+ * (titleScore < 20) and unrelated same-title tracks by a different artist
+ * (artistScore === 0, including bootleg re-uploads that cram the real artist
+ * into the title field) cannot slip past the threshold.
  */
 export function scoreCandidate(source: AppleMusicTrack, candidate: Song): number {
   const srcCleanNorm = normalizeText(cleanTrackTitle(source.name));
@@ -336,7 +396,9 @@ export function scoreCandidate(source: AppleMusicTrack, candidate: Song): number
 
   if (!srcCleanNorm || !candCleanNorm) return 0;
 
-  // 1. Title similarity (0..55)
+  // 1. Title similarity (0..55), evaluated primarily on core titles so shared
+  //    parenthetical tags like "(Remix)" or "(Niklas Ibach Remix)" cannot
+  //    inflate unrelated tracks.
   let titleScore = 0;
   if (srcCleanNorm === candCleanNorm) {
     titleScore = 55;
@@ -348,15 +410,12 @@ export function scoreCandidate(source: AppleMusicTrack, candidate: Song): number
     if (shorter >= 2 && (srcCore.includes(candCore) || candCore.includes(srcCore))) {
       titleScore = Math.round(32 + 16 * (shorter / longer));
     } else {
-      const dice = Math.max(
-        diceSimilarity(srcCleanNorm, candCleanNorm),
-        diceSimilarity(srcCore, candCore),
-      );
+      const dice = diceSimilarity(srcCore || srcCleanNorm, candCore || candCleanNorm);
       titleScore = Math.round(dice * 50);
     }
   }
 
-  // 2. Duration fit (-25..+15)
+  // 2. Duration fit (-50..+15)
   let durationScore = 0;
   const bothDurations = source.duration > 0 && candidate.duration > 0;
   const durationDiff = bothDurations ? Math.abs(source.duration - candidate.duration) : -1;
@@ -364,11 +423,25 @@ export function scoreCandidate(source: AppleMusicTrack, candidate: Song): number
     if (durationDiff <= 3) durationScore = 15;
     else if (durationDiff <= 8) durationScore = 8;
     else if (durationDiff <= 15) durationScore = 2;
-    else if (durationDiff > 60) durationScore = -25;
-    else if (durationDiff > 30) durationScore = -15;
+    else if (durationDiff > 90) durationScore = -50;
+    else if (durationDiff > 60) durationScore = -35;
+    else if (durationDiff > 30) durationScore = -18;
+    else durationScore = -6;
   }
 
-  // 3. Artist overlap (0..30)
+  // 3. Album bonus (+5)
+  let albumScore = 0;
+  const srcAlbum = normalizeText(cleanTrackTitle(source.album));
+  const candAlbum = normalizeText(cleanTrackTitle(candidate.album));
+  if (
+    srcAlbum.length >= 2 &&
+    candAlbum.length >= 2 &&
+    (srcAlbum === candAlbum || srcAlbum.includes(candAlbum) || candAlbum.includes(srcAlbum))
+  ) {
+    albumScore = 5;
+  }
+
+  // 4. Artist overlap (0..30)
   const srcArtists = splitArtists(source.artist);
   const candArtists = splitArtists(candidate.artist);
   let artistScore = 0;
@@ -397,41 +470,81 @@ export function scoreCandidate(source: AppleMusicTrack, candidate: Song): number
         artistScore = 24;
       } else if (maxDice > 0.35) {
         artistScore = Math.round(maxDice * 25);
-      } else if (
-        isLatinOnlyName(source.artist) &&
-        hasCjk(candidate.artist) &&
-        titleScore >= 45 &&
-        (!bothDurations || durationDiff <= 8)
-      ) {
-        // Cross-script romanized artist (e.g. "Jay Chou" vs "周杰伦") when
-        // title & duration already strongly align: avoid penalizing language gap.
-        artistScore = 12;
+      } else {
+        // Symmetric cross-script rescue (e.g. "Utada" <-> "宇多田ヒカル",
+        // "大卫・葛瑞特" <-> "David Garrett", "吉普赛国王合唱团" <-> "Gipsy Kings").
+        // Requires strong corroboration (exact/near-exact title + duration <= 3s
+        // AND either matching album OR CN-localized Western artist name markers)
+        // so unrelated collisions like "Homeless - Ed Sheeran" vs Korean
+        // "HOMELESS - 姜昇润" (same 211s duration, different album) are rejected.
+        const crossScript =
+          (isLatinOnlyName(source.artist) && hasCjk(candidate.artist)) ||
+          (hasCjk(source.artist) && isLatinOnlyName(candidate.artist));
+        const localizedCjkArtist =
+          hasCjk(source.artist) &&
+          isLatinOnlyName(candidate.artist) &&
+          (/[·・]/.test(source.artist) ||
+            /(?:合唱团|乐队|乐团|组合|交响)$/.test(source.artist.trim()));
+        if (
+          crossScript &&
+          titleScore >= 48 &&
+          bothDurations &&
+          durationDiff <= 3 &&
+          (albumScore > 0 || localizedCjkArtist)
+        ) {
+          artistScore = 16;
+        }
       }
     }
   }
 
-  // 4. Version consistency (up to -30)
+  // Hard Gate A: reject unrelated songs even by the same artist (e.g. "305" vs
+  // "If I Can't Have You"). Exception: CN-storefront localized Western title
+  // (e.g. "不想起床" vs "Never Gonna Leave This Bed" — exact artist, exact
+  // duration <= 2s, matching album, opposite script).
+  if (titleScore < 20) {
+    const localizedTitleRescue =
+      artistScore >= 24 &&
+      bothDurations &&
+      durationDiff <= 2 &&
+      albumScore > 0 &&
+      hasCjk(source.name) !== hasCjk(candidate.name);
+    if (!localizedTitleRescue) {
+      return 0;
+    }
+    titleScore = 30;
+  }
+
+  // Hard Gate B: reject unrelated artists & bootleg re-uploads when both sides
+  // specify an artist name.
+  if (srcArtists.length > 0 && candArtists.length > 0 && artistScore === 0) {
+    return 0;
+  }
+
+  // 5. Version consistency (inspect both title and album on each side so e.g.
+  //    candidate album "City Sessions - Live" is caught and "Cover Sessions"
+  //    matches symmetrically).
   const srcTags = extractVersionTags(`${source.name} ${source.album}`);
-  const candTags = extractVersionTags(candidate.name);
+  const candTags = extractVersionTags(`${candidate.name} ${candidate.album}`);
   let versionScore = 0;
 
-  for (const heavyTag of ["instrumental", "dj", "cover"] as const) {
+  for (const heavyTag of ["instrumental", "dj", "cover", "slowed", "orchestral"] as const) {
     if (!srcTags.has(heavyTag) && candTags.has(heavyTag)) {
       versionScore -= 30;
     } else if (srcTags.has(heavyTag) && candTags.has(heavyTag)) {
       versionScore += 5;
     } else if (srcTags.has(heavyTag) && !candTags.has(heavyTag)) {
-      versionScore -= 10;
+      versionScore -= 18;
     }
   }
 
-  for (const modTag of ["live", "remix"] as const) {
+  for (const modTag of ["live", "remix", "demo", "radio_edit"] as const) {
     if (!srcTags.has(modTag) && candTags.has(modTag)) {
       versionScore -= 22;
     } else if (srcTags.has(modTag) && candTags.has(modTag)) {
       versionScore += 6;
     } else if (srcTags.has(modTag) && !candTags.has(modTag)) {
-      versionScore -= 8;
+      versionScore -= 12;
     }
   }
 
@@ -440,23 +553,13 @@ export function scoreCandidate(source: AppleMusicTrack, candidate: Song): number
       versionScore -= 12;
     } else if (srcTags.has(softTag) && candTags.has(softTag)) {
       versionScore += 4;
+    } else if (srcTags.has(softTag) && !candTags.has(softTag)) {
+      versionScore -= 12;
     }
   }
 
-  // Cap negative version penalty at -30
-  if (versionScore < -30) versionScore = -30;
-
-  // 5. Album bonus (+5)
-  let albumScore = 0;
-  const srcAlbum = normalizeText(cleanTrackTitle(source.album));
-  const candAlbum = normalizeText(cleanTrackTitle(candidate.album));
-  if (
-    srcAlbum.length >= 2 &&
-    candAlbum.length >= 2 &&
-    (srcAlbum === candAlbum || srcAlbum.includes(candAlbum) || candAlbum.includes(srcAlbum))
-  ) {
-    albumScore = 5;
-  }
+  // Cap negative version penalty at -35
+  if (versionScore < -35) versionScore = -35;
 
   const total = titleScore + artistScore + durationScore + versionScore + albumScore;
   return Math.max(0, Math.min(100, total));
@@ -537,41 +640,68 @@ export class CrossPlatformTrackMatcher {
   private async searchAndScore(
     provider: MusicProvider,
     track: AppleMusicTrack,
-    cleanName: string,
+    initialCleanName: string,
     primaryArtist: string,
   ): Promise<Array<{ song: Song; score: number }>> {
-    const primaryQuery = `${cleanName} ${primaryArtist}`.trim();
     const scoreAll = (songs: Song[]) =>
       songs
         .map((song) => ({ song, score: scoreCandidate(track, song) }))
         .filter((item) => item.score >= MATCH_MIN_SCORE)
         .sort((a, b) => b.score - a.score);
 
-    let candidates: Array<{ song: Song; score: number }> = [];
-    if (primaryQuery) {
+    const cleanName = foldDiacritics(initialCleanName || cleanTrackTitle(track.name) || track.name.trim());
+    const coreName = coreTitleForQuery(track.name);
+    const artistForQuery = foldDiacritics(primaryArtist);
+    const seenQueries = new Set<string>();
+
+    const runQuery = async (q: string): Promise<Array<{ song: Song; score: number }>> => {
+      const trimmed = q.replace(/\s+/g, " ").trim();
+      if (!trimmed || seenQueries.has(trimmed.toLowerCase())) return [];
+      seenQueries.add(trimmed.toLowerCase());
       try {
-        const res = await provider.search(primaryQuery, 10);
-        candidates = scoreAll(res.songs ?? []);
+        const songs =
+          typeof provider.searchSongs === "function"
+            ? await provider.searchSongs(trimmed, 10)
+            : (await provider.search(trimmed, 10)).songs ?? [];
+        return scoreAll(songs);
       } catch (err) {
         this.logger?.debug(
-          { platform: provider.platform, query: primaryQuery, err },
+          { platform: provider.platform, query: trimmed, err },
           "Cross-platform search failed",
         );
+        return [];
+      }
+    };
+
+    // 1. Primary query: "<cleanName> <primaryArtist>" (handles ~90% of tracks in 1 call).
+    let candidates = await runQuery(`${cleanName} ${artistForQuery}`);
+
+    // 2. If a parenthetical subtitle (e.g. "(Infinity Station Sessions)",
+    //    "(Hidden Track)", "(Minecraft Song)") prevented a hit, retry with core title.
+    if (candidates.length === 0 && coreName && coreName.toLowerCase() !== cleanName.toLowerCase()) {
+      candidates = await runQuery(`${coreName} ${artistForQuery}`);
+    }
+
+    // 3. Reversed query "<primaryArtist> <coreName>" (fixes Kugou mobile search
+    //    index quirks where "Beautiful Scars Maximillian" fails while
+    //    "Maximillian Beautiful Scars" returns the exact official track).
+    if (candidates.length === 0 && artistForQuery && coreName) {
+      candidates = await runQuery(`${artistForQuery} ${coreName}`);
+    }
+
+    // 4. If artist is localized in CJK but the album carries the Latin original
+    //    artist name (e.g. "吉普赛国王合唱团" / album "Gipsy Kings"), try it.
+    if (candidates.length === 0 && coreName && hasCjk(primaryArtist)) {
+      const latinHint = extractLatinAlbumArtistHint(track.album);
+      if (latinHint) {
+        candidates = await runQuery(`${coreName} ${latinHint}`);
       }
     }
 
-    // Fallback: if nothing passed threshold and artist is non-CJK (e.g. "Jay Chou"),
-    // search by cleaned title alone so Chinese catalogs can still match.
-    if (candidates.length === 0 && cleanName && primaryArtist && !hasCjk(primaryArtist)) {
-      try {
-        const res = await provider.search(cleanName, 10);
-        candidates = scoreAll(res.songs ?? []);
-      } catch (err) {
-        this.logger?.debug(
-          { platform: provider.platform, query: cleanName, err },
-          "Cross-platform fallback title-only search failed",
-        );
-      }
+    // 5. Title-only fallback (safe now that Hard Gate B rejects artistScore === 0
+    //    false positives; rescues diacritics/aliases like "Utada" -> "宇多田ヒカル").
+    if (candidates.length === 0 && coreName) {
+      candidates = await runQuery(coreName);
     }
 
     return candidates.slice(0, 3);

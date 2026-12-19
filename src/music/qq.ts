@@ -341,6 +341,14 @@ export class QQMusicProvider implements MusicProvider {
     return this.searchViaClientSearchCp(query, limit, offset);
   }
 
+  /** Lightweight song-only search (1 musicu.fcg sub-request instead of 4). */
+  async searchSongs(query: string, limit = 20, offset = 0): Promise<Song[]> {
+    const primary = await this.searchViaMusicuFcg(query, limit, offset, true);
+    if (primary) return primary.songs;
+    const fallback = await this.searchViaClientSearchCp(query, limit, offset, true);
+    return fallback.songs;
+  }
+
   /** Primary search via u.y.qq.com/cgi-bin/musicu.fcg.
    *
    * Two upstream API changes (2026-05) required fixes:
@@ -350,7 +358,8 @@ export class QQMusicProvider implements MusicProvider {
   private async searchViaMusicuFcg(
     query: string,
     limit: number,
-    offset = 0
+    offset = 0,
+    songsOnly = false
   ): Promise<SearchResult | null> {
     try {
       // num_per_page must stay >= 10 (lower values return empty). It is now
@@ -359,36 +368,43 @@ export class QQMusicProvider implements MusicProvider {
       // limit-aligned pages so offset is a multiple of limit.
       const numPerPage = Math.max(10, Math.min(limit, 50));
       const pageNum = Math.floor(offset / limit) + 1;
-      const reqData = JSON.stringify({
+      const payload: Record<string, unknown> = {
         req_0: {
           module: "music.search.SearchCgiService",
           method: "DoSearchForQQMusicDesktop",
           param: { query, num_per_page: numPerPage, page_num: pageNum, search_type: 0 },
         },
-        req_album: {
+      };
+      if (!songsOnly) {
+        payload.req_album = {
           module: "music.search.SearchCgiService",
           method: "DoSearchForQQMusicDesktop",
           param: { query, num_per_page: numPerPage, page_num: pageNum, search_type: 2 },
-        },
-        req_playlist: {
+        };
+        payload.req_playlist = {
           module: "music.search.SearchCgiService",
           method: "DoSearchForQQMusicDesktop",
           param: { query, num_per_page: numPerPage, page_num: pageNum, search_type: 3 },
-        },
+        };
         // search_type 1 = singers. Folded into the same batch so artist search
         // costs no extra round-trip.
-        req_artist: {
+        payload.req_artist = {
           module: "music.search.SearchCgiService",
           method: "DoSearchForQQMusicDesktop",
           param: { query, num_per_page: numPerPage, page_num: pageNum, search_type: 1 },
-        },
-      });
+        };
+      }
+      const reqData = JSON.stringify(payload);
       const res = await qqMusicuApi.get("/cgi-bin/musicu.fcg", {
         params: { format: "json", data: reqData },
       });
 
       const songList: any[] =
         res.data?.req_0?.data?.body?.song?.list ?? [];
+      if (songsOnly) {
+        if (songList.length === 0) return null;
+        return { songs: mapQqSongs(songList), playlists: [], albums: [] };
+      }
       const artistList: any[] =
         res.data?.req_artist?.data?.body?.singer?.list ?? [];
       // Only fall back to the older client_search_cp path when the batch came
@@ -419,7 +435,8 @@ export class QQMusicProvider implements MusicProvider {
   private async searchViaClientSearchCp(
     query: string,
     limit: number,
-    offset = 0
+    offset = 0,
+    songsOnly = false
   ): Promise<SearchResult> {
     // `p` is the 1-based page cursor. The web pages in limit-aligned steps so
     // offset is a multiple of limit.
@@ -432,6 +449,15 @@ export class QQMusicProvider implements MusicProvider {
       type: 0,
       cr: 1,
     };
+    if (songsOnly) {
+      try {
+        const songRes = await qqSearchApi.get("/soso/fcgi-bin/client_search_cp", { params: songParams });
+        const songList: any[] = songRes.data?.data?.song?.list ?? [];
+        return { songs: mapQqSongs(songList), playlists: [], albums: [] };
+      } catch {
+        return { songs: [], playlists: [], albums: [] };
+      }
+    }
     const albumParams = {
       w: query,
       format: "json",
